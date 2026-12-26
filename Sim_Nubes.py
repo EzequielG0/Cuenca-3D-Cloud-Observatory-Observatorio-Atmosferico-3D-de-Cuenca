@@ -1,0 +1,2481 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Sim_Nubes.py — Observatorio Atmosférico 3D GPU conectado a datos reales de Cuenca, Ecuador.
+Lee cuenca_static_gis.npz (Copernicus 30 m + ESA WorldCover 10 m) y cuenca_live_atmos.npz
+(Open-Meteo multinivel + GOES-19 NetCDF4) generados por cuenca_data_pipeline.py.
+
+Uso:
+    python Sim_Nubes.py                  hora real, datos actuales
+    python Sim_Nubes.py --hora 17.3      atardecer desde el Mirador de Turi
+    python Sim_Nubes.py --refresh        actualiza GOES-19 + Open-Meteo antes de abrir
+
+Controles:
+    Clic izq. (arrastrar) / C : Girar cámara / capturar ratón
+    W A S D + R / F           : Volar horizontal / subir-bajar (Shift = x4)
+    Q / E / T                 : Hora solar atrás / adelante / hora real
+    1 / 2 / 3 / 4             : Render 0.5x / 0.75x / 1.0x / Temporal Bayer 2x2 (Nativo)
+    I / L / M / Espacio       : HUD / Sonda (Centro vs Cámara) / Microdetalle / Pausar física
+    U                         : Actualizar GOES-19 + Open-Meteo en segundo plano
+    G / H / V / B             : Menos nubes / Más nubes / Lluvia / Restaurar observación
+    O / P / ESC               : Mirador de Turi / Captura PNG / Soltar ratón o salir
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+import moderngl
+import numpy as np
+import pygame
+
+
+# =============================================================================
+# 1. CONSTANTES FÍSICAS, GEOGRÁFICAS Y DE RENDIMIENTO (GTX 1050 Ti)
+# =============================================================================
+
+LAT, LON = -2.9001, -79.0059
+TZ_EC = timezone(timedelta(hours=-5))
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_NPZ = os.path.join(BASE_DIR, "cuenca_static_gis.npz")
+LIVE_NPZ = os.path.join(BASE_DIR, "cuenca_live_atmos.npz")
+PIPELINE_SCRIPT = os.path.join(BASE_DIR, "cuenca_data_pipeline.py")
+
+# Dominio físico 3D centrado en Cuenca (x=Este, y=Arriba AGL, z=Sur)
+NX, NY, NZ = 96, 40, 96
+CNX, CNY, CNZ = NX // 2, NY // 2, NZ // 2
+WG_X, WG_Y, WG_Z = 8, 4, 8
+LX, LY, LZ = 24_000.0, 6_400.0, 24_000.0
+DX, DY, DZ = LX / NX, LY / NY, LZ / NZ
+
+TERRAIN_N = 512
+TERRAIN_MESH_N = 256
+TERRAIN_SPAN = 40_000.0
+REG_SPAN = 240_000.0
+
+PHYS_HZ = 14.0
+DT_SIM = 6.5
+WARMUP_STEPS = 22
+MG_PRE_SMOOTH, MG_COARSE_SMOOTH, MG_POST_SMOOTH = 4, 12, 4
+
+G_ACCEL, CP, RD, RV = 9.80665, 1004.0, 287.05, 461.50
+LV, LF = 2.501e6, 3.337e5
+LS = LV + LF
+EPS_GAS = RD / RV
+
+VORT_EPS = 0.008
+TAU_WIND, TAU_Q, TAU_THETA, TAU_W = 260.0, 300.0, 700.0, 160.0
+NUDGE_AMP = 0.14
+Q_AUTO, K_AUTO = 0.48e-3, 1.3e-3
+RAIN_FALL_MS, ICE_FALL_MS = 5.0, 0.55
+SURF_HEAT = 1.05e-3
+CLOUD_VISIBLE = 0.08e-3
+
+WIN_SIZE = (1280, 720)
+MAX_STEPS, LIGHT_STEPS = 128, 6
+STEP_M, COARSE_MULT, FAR_M = 80.0, 3.0, 44_000.0
+FOV_Y = 66.0
+Z_NEAR, Z_FAR = 12.0, 95_000.0
+
+R_EFF_LIQ = 8.5e-6
+EXT_LIQ = 0.27 * (3.0 * 0.9 * 1e-3) / (2.0 * 1000.0 * R_EFF_LIQ)
+EXT_ICE = EXT_LIQ * 0.46
+EXT_RAIN = 0.0028
+SUN_INTENSITY, MOON_INTENSITY = 21.5, 0.36
+NOISE_N, NOISE_TILE_M, PATTERN_N = 64, 1350.0, 128
+HUD_W, HUD_H = 486, 276
+
+CARDINALS = "N NNE NE ENE E ESE SE SSE S SSO SO OSO O ONO NO NNO".split()
+
+
+# =============================================================================
+# 2. CARGA DE DATOS REALES (.NPZ), ASTRONOMÍA Y UTILIDADES
+# =============================================================================
+
+@dataclass
+class AtmosDataset:
+    stamp: str
+    source: str
+    goes_file: str
+    z_agl: np.ndarray
+    p_hpa: np.ndarray
+    t_c: np.ndarray
+    td_c: np.ndarray
+    rh_pct: np.ndarray
+    u_east: np.ndarray
+    w_south: np.ndarray
+    precip_mm: float
+    low: float
+    mid: float
+    high: float
+    lcl_m: float
+    freeze_m: float
+    cape: float
+    cin: float
+    cirrus_alt_m: float
+    goes_local_rgba: np.ndarray
+    goes_reg_rg: np.ndarray
+
+
+def smoothstep_np(a: float, b: float, x):
+    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def inv_normal_cdf(p: float) -> float:
+    p = min(max(float(p), 1e-4), 1.0 - 1e-4)
+    a = (-39.69683028665376, 220.9460984245205, -275.9285104469687,
+         138.3577518672690, -30.66479806614716, 2.506628277459239)
+    b = (-54.47609879822406, 161.5858368580409, -155.6989798598866,
+         66.80131188771972, -13.28068155288572)
+    c = (-0.007784894002430293, -0.3223964580411365, -2.400758277161838,
+         -2.549732539343734, 4.374664141464968, 2.938163982698783)
+    d = (0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416)
+    if p < 0.02425:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0)
+    if p <= 0.97575:
+        q = p - 0.5
+        r = q * q
+        return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q / (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0)
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0)
+
+
+def qsat_water_np(temp_k: np.ndarray, p_hpa: np.ndarray) -> np.ndarray:
+    tc = np.clip(temp_k - 273.15, -75.0, 55.0)
+    es = 6.1094 * np.exp((17.625 * tc) / (tc + 243.04))
+    return (EPS_GAS * es) / np.maximum(p_hpa - es, 1.5)
+
+
+def ensure_npz_exist(refresh: bool = False) -> None:
+    if refresh or not (os.path.exists(STATIC_NPZ) and os.path.exists(LIVE_NPZ)):
+        if not os.path.exists(PIPELINE_SCRIPT):
+            raise FileNotFoundError(
+                f"Faltan los .npz y no se encontró {PIPELINE_SCRIPT}. "
+                "Coloca cuenca_data_pipeline.py en la misma carpeta y ejecútalo."
+            )
+        print("[Datos] Ejecutando cuenca_data_pipeline.py...")
+        subprocess.run([sys.executable, PIPELINE_SCRIPT], check=True)
+
+
+def load_static_gis() -> tuple[np.ndarray, np.ndarray, float, float]:
+    d = np.load(STATIC_NPZ)
+    h_agl = d["elevation_agl"].astype(np.float32)
+    urban = d["urban_mask"].astype(np.float32)
+    water = d["water_mask"].astype(np.float32)
+    heat_w = d["heat_weight"].astype(np.float32)
+    forest = d["forest_mask"].astype(np.float32)
+    paramo = d["paramo_mask"].astype(np.float32)
+    crop = (d["crop_mask"] + d["shrub_mask"]).astype(np.float32) if "crop_mask" in d else np.zeros_like(h_agl)
+    albedo = d["albedo"].astype(np.float32)
+
+    terrain_rgba = np.stack((h_agl, urban, water, heat_w), axis=-1).astype(np.float32)
+    biomes_rgba = np.stack((forest, paramo, np.clip(crop, 0.0, 1.0), albedo), axis=-1).astype(np.float16)
+    return terrain_rgba, biomes_rgba, float(d["valley_asl"]), float(h_agl.max())
+
+
+def load_live_atmos(valley_asl: float) -> AtmosDataset:
+    d = np.load(LIVE_NPZ, allow_pickle=False)
+    stamp = str(d["stamp"].item())[-5:]
+    goes_file = str(d["goes_c13_file"].item())
+
+    cm = d["goes_cloud_mask"].astype(np.float32)
+    lm = d["goes_low_mid_mask"].astype(np.float32) if "goes_low_mid_mask" in d else cm
+    cth_agl = np.clip(np.nan_to_num(d["goes_cth_agl_m"], nan=0.0), 0.0, 12_000.0).astype(np.float32)
+    tau_n = np.clip(d["goes_tau_opt"] / 35.0, 0.0, 1.0).astype(np.float32)
+    goes_local = np.stack((cm, lm, cth_agl, tau_n), axis=-1).astype(np.float16)
+
+    tb_reg = d["goes_tb_reg_k"].astype(np.float32)
+    ht_reg_agl = d["goes_ht_reg_asl_m"].astype(np.float32) - valley_asl
+    bcm_reg = np.nan_to_num(d["goes_bcm_reg"].astype(np.float32), nan=0.0)
+    cold = np.clip((260.0 - np.nan_to_num(tb_reg, nan=280.0)) / 48.0, 0.0, 1.0)
+    is_high = np.where(np.isfinite(ht_reg_agl), smoothstep_np(5600.0, 6800.0, ht_reg_agl), smoothstep_np(258.0, 242.0, tb_reg))
+    high_op = np.clip(is_high * np.maximum(bcm_reg, smoothstep_np(266.0, 248.0, tb_reg)) * (0.45 + 0.55 * cold), 0.0, 1.0)
+    goes_reg = np.stack((high_op, cold), axis=-1).astype(np.float16)
+
+    hm = d["goes_high_mask"] > 0.5 if "goes_high_mask" in d else (cth_agl > 6200.0)
+    valid_hi = hm & (cth_agl > 6200.0)
+    cirrus_alt = float(np.clip(np.nanmedian(cth_agl[valid_hi]), 7200.0, 10_500.0)) if valid_hi.any() else 8600.0
+
+    return AtmosDataset(
+        stamp=stamp, source="GOES19+OM", goes_file=goes_file,
+        z_agl=d["z_agl_m"].astype(np.float64), p_hpa=d["p_hpa"].astype(np.float64),
+        t_c=d["t_c"].astype(np.float64), td_c=d["td_c"].astype(np.float64),
+        rh_pct=d["rh_pct"].astype(np.float64),
+        u_east=d["u_ms"].astype(np.float64), w_south=-d["v_ms"].astype(np.float64),
+        precip_mm=float(d["precip_mm"]),
+        low=float(d["cloud_low"]), mid=float(d["cloud_mid"]), high=float(d["cloud_high"]),
+        lcl_m=float(d["lcl_agl_m"]), freeze_m=float(d["freeze_agl_m"]),
+        cape=float(d["cape_jkg"]), cin=float(d["cin_jkg"]),
+        cirrus_alt_m=cirrus_alt, goes_local_rgba=goes_local, goes_reg_rg=goes_reg,
+    )
+
+
+def describe_atmos(a: AtmosDataset) -> str:
+    spd = math.hypot(float(a.u_east[0]), float(a.w_south[0]))
+    deg = (math.degrees(math.atan2(-a.u_east[0], a.w_south[0])) + 360.0) % 360.0
+    card = CARDINALS[int((deg + 11.25) // 22.5) % 16]
+    return (
+        f"{a.t_c[0]:.1f}°C HR {a.rh_pct[0]:.0f}% | B/M/A "
+        f"{100*a.low:.0f}/{100*a.mid:.0f}/{100*a.high:.0f}% | "
+        f"{card} {3.6*spd:.0f} km/h | {a.precip_mm:.2f} mm"
+    )
+
+
+J2000 = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
+RE, RTOP = 6360e3, 6460e3
+BETA_R = np.array((5.802e-6, 13.558e-6, 33.1e-6))
+BETA_ME = 4.44e-6
+BETA_O = np.array((0.650e-6, 1.881e-6, 0.085e-6))
+
+
+def _ecliptic_to_world(lon: float, lat: float, days: float) -> np.ndarray:
+    eps = math.radians(23.439 - 4e-7 * days)
+    x = math.cos(lat) * math.cos(lon)
+    y = math.cos(eps) * math.cos(lat) * math.sin(lon) - math.sin(eps) * math.sin(lat)
+    z = math.sin(eps) * math.cos(lat) * math.sin(lon) + math.cos(eps) * math.sin(lat)
+    ra, dec = math.atan2(y, x), math.asin(max(-1.0, min(1.0, z)))
+    hour = math.radians((280.46061837 + 360.98564736629 * days + LON) % 360.0) - ra
+    phi = math.radians(LAT)
+    east = -math.cos(dec) * math.sin(hour)
+    north = math.cos(phi) * math.sin(dec) - math.sin(phi) * math.cos(dec) * math.cos(hour)
+    up = math.sin(phi) * math.sin(dec) + math.cos(phi) * math.cos(dec) * math.cos(hour)
+    v = np.array((east, up, -north), dtype=np.float64)
+    return v / (np.linalg.norm(v) + 1e-12)
+
+
+def sun_direction(when: datetime) -> np.ndarray:
+    d = (when - J2000).total_seconds() / 86400.0
+    g = math.radians(357.528 + 0.9856003 * d)
+    lon = 280.460 + 0.9856474 * d + 1.915 * math.sin(g) + 0.020 * math.sin(2.0 * g)
+    return _ecliptic_to_world(math.radians(lon % 360.0), 0.0, d)
+
+
+def moon_direction(when: datetime) -> np.ndarray:
+    d = (when - J2000).total_seconds() / 86400.0
+    T = d / 36525.0
+    s = lambda a, b: math.sin(math.radians(a + b * T))
+    lon = (
+        218.32 + 481267.881*T + 6.29*s(134.9, 477198.85) - 1.27*s(259.2, -413335.38)
+        + 0.66*s(235.7, 890534.23) + 0.21*s(269.9, 954397.70)
+        - 0.19*s(357.5, 35999.05) - 0.11*s(186.6, 966404.05)
+    )
+    lat = (
+        5.13*s(93.3, 483202.03) + 0.28*s(228.2, 960400.87)
+        - 0.28*s(318.3, 6003.18) - 0.17*s(217.6, -407332.20)
+    )
+    return _ecliptic_to_world(math.radians(lon % 360.0), math.radians(lat), d)
+
+
+def sun_transmittance(sin_el: float, alt_asl: float) -> np.ndarray:
+    r0 = RE + alt_asl
+    closest = r0 * math.sqrt(max(1.0 - sin_el * sin_el, 0.0)) if sin_el < 0.0 else r0
+    vis = float(smoothstep_np(RE - 600.0, RE + 2600.0, closest))
+    if vis <= 0.0:
+        return np.zeros(3)
+    length = -r0 * sin_el + math.sqrt(max((r0 * sin_el)**2 + RTOP*RTOP - r0*r0, 0.0))
+    s = length * np.linspace(0.0, 1.0, 97) ** 2
+    mid, ds = 0.5 * (s[1:] + s[:-1]), np.diff(s)
+    h = np.maximum(np.sqrt(r0*r0 + mid*mid + 2.0*r0*mid*sin_el) - RE, 0.0)
+    tau = (
+        BETA_R * np.sum(np.exp(-h / 8000.0) * ds)
+        + BETA_ME * np.sum(np.exp(-h / 1200.0) * ds)
+        + BETA_O * np.sum(np.maximum(0.0, 1.0 - np.abs(h - 25e3) / 15e3) * ds)
+    )
+    return np.exp(-tau) * vis
+
+
+def compute_environment(when: datetime, valley_asl: float, cirrus_alt_m: float) -> dict:
+    sun, moon = sun_direction(when), moon_direction(when)
+    el_deg = math.degrees(math.asin(max(-1.0, min(1.0, float(sun[1])))))
+    moon_illum = 0.5 * (1.0 - float(np.dot(sun, moon)))
+    lights = [SUN_INTENSITY * sun_transmittance(float(sun[1]), valley_asl + h) for h in (200, 1100, 5000, cirrus_alt_m)]
+    moon_vis = float(smoothstep_np(-0.04, 0.16, float(moon[1])))
+    moonlight = MOON_INTENSITY * (0.25 + 0.75 * moon_illum) * moon_vis * np.array((0.56, 0.70, 1.0))
+
+    light_dir, sun_disk = sun, 1.6 * lights[0]
+    if lights[2].sum() < moonlight.sum():
+        light_dir, lights = moon, [moonlight] * 4
+
+    night = float(smoothstep_np(1.5, -7.5, el_deg))
+    night_sky = np.array((0.0018, 0.0026, 0.0052)) * night * (1.0 + 1.8 * moon_illum * max(float(moon[1]), 0.0))
+    exposure = float(np.interp(el_deg, (-14, -6, -2, 3, 14, 90), (6.4, 4.1, 2.3, 1.35, 1.0, 0.82)))
+    return {
+        "sun_y": float(sun[1]),
+        "uniforms": {
+            "uSunDir": sun, "uMoonDir": moon, "uLightDir": light_dir,
+            "uGroundLight": lights[0], "uSunLow": lights[1], "uSunHigh": lights[2],
+            "uCirrusLight": lights[3], "uSunDisk": sun_disk,
+            "uNight": night, "uNightSky": night_sky, "uExposure": exposure,
+        },
+    }
+
+
+# =============================================================================
+# 3. MALLA DE TERRENO, PATRONES DE TURBULENCIA Y RUIDO 3D PERLIN-WORLEY
+# =============================================================================
+
+def build_terrain_mesh(grid_n: int = TERRAIN_MESH_N) -> tuple[np.ndarray, np.ndarray]:
+    lin = np.linspace(-0.5 * TERRAIN_SPAN, 0.5 * TERRAIN_SPAN, grid_n, dtype=np.float32)
+    gx, gz = np.meshgrid(lin, lin)
+    verts = np.stack((gx, gz), axis=-1).reshape(-1, 2).astype(np.float32)
+    r, c = np.arange(grid_n - 1, dtype=np.uint32)[:, None], np.arange(grid_n - 1, dtype=np.uint32)[None, :]
+    v00 = r * grid_n + c
+    tris = np.stack((v00, v00 + grid_n, v00 + 1, v00 + 1, v00 + grid_n, v00 + grid_n + 1), axis=-1).reshape(-1)
+    return verts, tris.astype(np.uint32)
+
+
+def _periodic_fbm_2d(n: int, k_min: int, k_max: int, slope: float, seed: int) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    k = np.hypot(np.fft.fftfreq(n)[None, :] * n, np.fft.fftfreq(n)[:, None] * n)
+    spec = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))
+    filt = np.where((k >= k_min) & (k <= k_max), np.power(np.maximum(k, 1.0), -slope), 0.0)
+    f = np.fft.ifft2(spec * filt).real
+    return ((f - f.mean()) / (f.std() + 1e-8)).astype(np.float32)
+
+
+def build_cloud_patterns_rgba(n: int = PATTERN_N) -> np.ndarray:
+    return np.stack((
+        _periodic_fbm_2d(n, 2, 11, 1.35, 101), _periodic_fbm_2d(n, 2, 11, 1.35, 202),
+        _periodic_fbm_2d(n, 2, 9, 1.45, 303), _periodic_fbm_2d(n, 2, 9, 1.45, 404),
+    ), axis=-1).astype(np.float32)
+
+
+def _norm_pct(a: np.ndarray) -> np.ndarray:
+    lo, hi = np.percentile(a, (1.0, 99.0))
+    return np.clip((a - lo) / (hi - lo + 1e-8), 0.0, 1.0).astype(np.float32)
+
+
+def _lattice3(n: int, freq: int):
+    c = (np.arange(n, dtype=np.float32) + 0.5) * freq / n
+    z, y, x = np.meshgrid(c, c, c, indexing="ij")
+    ci = [a.astype(np.int32) for a in (x, y, z)]
+    return ci, [a - i for a, i in zip((x, y, z), ci)]
+
+
+def _perlin3(n: int, freq: int, rng: np.random.Generator) -> np.ndarray:
+    grad = rng.standard_normal((freq, freq, freq, 3)).astype(np.float32)
+    grad /= np.linalg.norm(grad, axis=-1, keepdims=True) + 1e-8
+    (xi, yi, zi), (xf, yf, zf) = _lattice3(n, freq)
+    u, v, w = (t * t * t * (t * (t * 6.0 - 15.0) + 10.0) for t in (xf, yf, zf))
+    out = np.zeros_like(xf)
+    for dz in (0, 1):
+        for dy in (0, 1):
+            for dx in (0, 1):
+                g = grad[(zi + dz) % freq, (yi + dy) % freq, (xi + dx) % freq]
+                dot = g[..., 0]*(xf - dx) + g[..., 1]*(yf - dy) + g[..., 2]*(zf - dz)
+                out += dot * (u if dx else 1.0 - u) * (v if dy else 1.0 - v) * (w if dz else 1.0 - w)
+    return out
+
+
+def _worley3(n: int, freq: int, rng: np.random.Generator) -> np.ndarray:
+    pts = rng.random((freq, freq, freq, 3), dtype=np.float32)
+    (xi, yi, zi), (xf, yf, zf) = _lattice3(n, freq)
+    best = np.full(xf.shape, 9.0, dtype=np.float32)
+    for dz in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                p = pts[(zi + dz) % freq, (yi + dy) % freq, (xi + dx) % freq]
+                np.minimum(best, (p[..., 0]+dx-xf)**2 + (p[..., 1]+dy-yf)**2 + (p[..., 2]+dz-zf)**2, out=best)
+    return 1.0 - np.clip(np.sqrt(best), 0.0, 1.0)
+
+
+def bake_noise_3d(n: int = NOISE_N, seed: int = 7) -> np.ndarray:
+    t0 = time.perf_counter()
+    rng = np.random.default_rng(seed)
+    perlin = _norm_pct(_perlin3(n, 4, rng) + 0.5 * _perlin3(n, 8, rng) + 0.25 * _perlin3(n, 16, rng))
+    w4, w8, w16 = _worley3(n, 4, rng), _worley3(n, 8, rng), _worley3(n, 16, rng)
+    billow = _norm_pct(0.625 * w4 + 0.25 * w8 + 0.125 * w16)
+    pw = _norm_pct(billow + perlin * (1.0 - billow))
+    erode = _norm_pct(0.65 * w8 + 0.35 * w16)
+    print(f"[GPU] Ruido 3D Perlin-Worley {n}³ horneado en {(time.perf_counter()-t0)*1000:.0f} ms")
+    return (np.stack((pw, erode, perlin, w16), axis=-1) * 255.0 + 0.5).astype(np.uint8)
+
+
+# =============================================================================
+# 4. COMPUTE SHADERS GLSL 430 (MACCORMACK + MULTIGRID + HIELO + GOES-19)
+# =============================================================================
+
+GLSL_DEFINES = {
+    "NX": NX, "NY": NY, "NZ": NZ, "CNX": CNX, "CNY": CNY, "CNZ": CNZ,
+    "WG_X": WG_X, "WG_Y": WG_Y, "WG_Z": WG_Z,
+    "LX": f"{LX:.1f}", "LY": f"{LY:.1f}", "LZ": f"{LZ:.1f}",
+    "DX": f"{DX:.4f}", "DY": f"{DY:.4f}", "DZ": f"{DZ:.4f}",
+    "TERRAIN_SPAN": f"{TERRAIN_SPAN:.1f}", "REG_SPAN": f"{REG_SPAN:.1f}", "DT_SIM": f"{DT_SIM:.4f}",
+    "G_ACCEL": f"{G_ACCEL:.5f}", "CP": f"{CP:.2f}", "RD": f"{RD:.3f}", "RV": f"{RV:.3f}",
+    "LV": f"{LV:.1f}", "LF": f"{LF:.1f}", "LS": f"{LS:.1f}", "EPS_GAS": f"{EPS_GAS:.6f}",
+    "VORT_EPS": f"{VORT_EPS:.5f}", "TAU_WIND": f"{TAU_WIND:.2f}", "TAU_Q": f"{TAU_Q:.2f}",
+    "TAU_THETA": f"{TAU_THETA:.2f}", "TAU_W": f"{TAU_W:.2f}", "NUDGE_AMP": f"{NUDGE_AMP:.4f}",
+    "Q_AUTO": f"{Q_AUTO:.7f}", "K_AUTO": f"{K_AUTO:.6f}",
+    "RAIN_FALL": f"{RAIN_FALL_MS:.3f}", "ICE_FALL": f"{ICE_FALL_MS:.3f}", "SURF_HEAT": f"{SURF_HEAT:.6f}",
+    "CLOUD_VIS": f"{CLOUD_VISIBLE:.7f}",
+    "EXT_LIQ": f"{EXT_LIQ:.6f}", "EXT_ICE": f"{EXT_ICE:.6f}", "EXT_RAIN": f"{EXT_RAIN:.6f}",
+    "SUN_I": f"{SUN_INTENSITY:.2f}", "NOISE_TILE": f"{NOISE_TILE_M:.1f}",
+    "STEP_M": f"{STEP_M:.2f}", "COARSE": f"{COARSE_MULT:.2f}", "FAR_M": f"{FAR_M:.1f}",
+    "MAX_STEPS": MAX_STEPS, "LIGHT_STEPS": LIGHT_STEPS, "HUD_W": HUD_W, "HUD_H": HUD_H,
+}
+
+
+def prep_glsl(src: str) -> str:
+    return "#version 430 core\n" + "".join(f"#define {k} {v}\n" for k, v in GLSL_DEFINES.items()) + src
+
+
+CS_COMMON = """
+layout(local_size_x = WG_X, local_size_y = WG_Y, local_size_z = WG_Z) in;
+const ivec3 GRID = ivec3(NX, NY, NZ);
+const vec3 DOMAIN = vec3(LX, LY, LZ);
+const vec3 CELL = vec3(DX, DY, DZ);
+
+float sstep(float a, float b, float x) {
+    float t = clamp((x - a) / max(b - a, 1e-6), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+float qsatWater(float tempK, float pHpa) {
+    float tc = clamp(tempK - 273.15, -75.0, 55.0);
+    float es = 6.1094 * exp((17.625 * tc) / (tc + 243.04));
+    return (EPS_GAS * es) / max(pHpa - es, 1.5);
+}
+float qsatIce(float tempK, float pHpa) {
+    float tc = clamp(tempK - 273.15, -80.0, 0.0);
+    float es = 6.1094 * exp((21.875 * tc) / (tc + 265.5));
+    return (EPS_GAS * es) / max(pHpa - es, 1.5);
+}
+vec2 cellToGISUV(ivec2 xz, ivec2 gridXZ) {
+    vec2 wXZ = ((vec2(xz) + 0.5) / vec2(gridXZ) - 0.5) * DOMAIN.xz;
+    return clamp(wXZ / TERRAIN_SPAN + 0.5, vec2(0.001), vec2(0.999));
+}
+float terrainAtCell(ivec2 xz, ivec2 gridXZ, sampler2D terrainTex) {
+    return textureLod(terrainTex, cellToGISUV(xz, gridXZ), 0.0).r;
+}
+bool isFluidCell(ivec3 c, ivec3 gDim, vec3 cDim, sampler2D terrainTex) {
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, gDim))) return false;
+    return ((float(c.y) + 0.5) * cDim.y) >= terrainAtCell(c.xz, gDim.xz, terrainTex);
+}
+vec3 worldPosToUVW(vec3 posM) {
+    vec3 hc = 0.5 / vec3(GRID);
+    return clamp(posM / DOMAIN, hc, 1.0 - hc);
+}
+"""
+
+CS_INIT = CS_COMMON + """
+uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
+uniform vec4 uLowLayer, uMidLayer;
+uniform float uCapeNorm;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
+layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
+layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
+layout(r32f,    binding = 3) writeonly uniform image3D uPresOut;
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(gid, GRID))) return;
+    vec4 env0 = texelFetch(uEnvTex, ivec2(gid.y, 0), 0);
+    vec4 env1 = texelFetch(uEnvTex, ivec2(gid.y, 1), 0);
+    float exner = env0.y, th0 = env0.z, qvs0 = env0.w;
+    float U = env1.x, W = env1.y, rh = env1.z;
+    bool fluid = isFluidCell(gid, GRID, CELL, uTerrainTex);
+    vec2 uv = (vec2(gid.xz) + 0.5) / vec2(GRID.xz);
+    vec4 pat = textureLod(uPatternTex, uv, 0.0);
+    vec4 goes = textureLod(uGoesTex, cellToGISUV(gid.xz, GRID.xz), 0.0);
+    float yc = (float(gid.y) + 0.5) * CELL.y;
+
+    if (goes.r < 0.25) {
+        rh = min(rh, 0.80);
+    } else if (goes.g > 0.35 && goes.b > 450.0) {
+        float base = clamp(min(uLowLayer.x, goes.b - 550.0), 550.0, 2200.0);
+        float top = clamp(goes.b + 160.0 * pat.r, base + 380.0, DOMAIN.y - 350.0);
+        float win = sstep(base - 180.0, base + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 200.0, yc));
+        rh = mix(rh, max(rh, 1.0 + NUDGE_AMP * (0.45 + 0.75 * goes.a + 0.35 * pat.r)), win);
+    } else {
+        float satB = 0.25 * goes.a;
+        if (uLowLayer.z > 0.02) {
+            float exc = (pat.r + satB) - uLowLayer.w;
+            float top = uLowLayer.x + uLowLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
+            float win = sstep(uLowLayer.x - 160.0, uLowLayer.x + 120.0, yc) * (1.0 - sstep(top - 140.0, top + 200.0, yc));
+            rh = mix(rh, max(rh, 1.0 + NUDGE_AMP * clamp(exc, -0.7, 1.6)), win);
+        }
+        if (uMidLayer.z > 0.02) {
+            float exc = (pat.b + satB) - uMidLayer.w;
+            float top = uMidLayer.x + uMidLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
+            float win = sstep(uMidLayer.x - 200.0, uMidLayer.x + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 220.0, yc));
+            rh = mix(rh, max(rh, 1.0 + 0.85 * NUDGE_AMP * clamp(exc, -0.7, 1.6)), win);
+        }
+    }
+
+    float baseJitter = clamp((0.7 * pat.r + 0.3 * pat.g) * 0.75, -1.0, 1.0) * 130.0;
+    float subLo = max(uLowLayer.x - 260.0 + baseJitter, 420.0);
+    float subHi = max(uLowLayer.x - 40.0 + baseJitter, subLo + 220.0);
+    float subCloud = 1.0 - sstep(subLo, subHi, yc);
+    rh = mix(rh, min(rh, 0.82), subCloud);
+
+    float qt = max(rh * qvs0, 0.0);
+    float qv = min(qt, qvs0);
+    float qCond = fluid ? max(qt - qvs0, 0.0) : 0.0;
+    float iceF = sstep(-4.0, -24.0, th0 * exner - 273.15);
+    float th_p = fluid ? (0.10 + 0.14 * uCapeNorm) * pat.g * exp(-yc / 1600.0) : 0.0;
+
+    imageStore(uVelOut, gid, fluid ? vec4(U, 0.0, W, 0.0) : vec4(0.0));
+    imageStore(uThermoOut, gid, vec4(th_p, qv, qCond * (1.0 - iceF), qCond * iceF));
+    imageStore(uPrecipOut, gid, vec4(0.0));
+    imageStore(uPresOut, gid, vec4(0.0));
+}
+"""
+
+CS_ADVECT_FWD = CS_COMMON + """
+uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
+uniform sampler2D uTerrainTex;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVelStar;
+layout(rgba32f, binding = 1) writeonly uniform image3D uThermoStar;
+layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(gid, GRID))) return;
+    if (!isFluidCell(gid, GRID, CELL, uTerrainTex)) {
+        vec4 th = texelFetch(uThermoIn, gid, 0);
+        imageStore(uVelStar, gid, vec4(0.0));
+        imageStore(uThermoStar, gid, vec4(th.x, th.y, 0.0, 0.0));
+        imageStore(uPrecipOut, gid, vec4(0.0));
+        return;
+    }
+    vec3 pos = (vec3(gid) + 0.5) * CELL;
+    vec3 v0 = texelFetch(uVelIn, gid, 0).xyz;
+    vec3 vMid = textureLod(uVelIn, worldPosToUVW(pos - 0.5 * DT_SIM * v0), 0.0).xyz;
+    vec3 uvwPrev = worldPosToUVW(pos - DT_SIM * vMid);
+    vec3 velS = textureLod(uVelIn, uvwPrev, 0.0).xyz;
+    vec4 thS = textureLod(uThermoIn, uvwPrev, 0.0);
+
+    vec3 icePrev = pos - DT_SIM * (vMid - vec3(0.0, ICE_FALL, 0.0));
+    float qiS = (icePrev.y >= DOMAIN.y) ? 0.0 : textureLod(uThermoIn, worldPosToUVW(icePrev), 0.0).w;
+    vec3 rainPrev = pos - DT_SIM * (vMid - vec3(0.0, RAIN_FALL, 0.0));
+    float qrOut = (rainPrev.y >= DOMAIN.y) ? 0.0 : textureLod(uPrecipIn, worldPosToUVW(rainPrev), 0.0).r;
+
+    imageStore(uVelStar, gid, vec4(velS, 0.0));
+    imageStore(uThermoStar, gid, vec4(thS.x, max(thS.y, 0.0), max(thS.z, 0.0), max(qiS, 0.0)));
+    imageStore(uPrecipOut, gid, vec4(max(qrOut, 0.0), 0.0, 0.0, 0.0));
+}
+"""
+
+CS_ADVECT_MACCORMACK = CS_COMMON + """
+uniform sampler3D uVelOrig, uVelStar, uThermoOrig, uThermoStar;
+uniform sampler2D uTerrainTex;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
+layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(gid, GRID))) return;
+    if (!isFluidCell(gid, GRID, CELL, uTerrainTex)) {
+        vec4 th = texelFetch(uThermoStar, gid, 0);
+        imageStore(uVelOut, gid, vec4(0.0));
+        imageStore(uThermoOut, gid, vec4(th.x, th.y, 0.0, 0.0));
+        return;
+    }
+    vec3 pos = (vec3(gid) + 0.5) * CELL;
+    vec3 v0 = texelFetch(uVelOrig, gid, 0).xyz;
+    vec3 vMid = textureLod(uVelOrig, worldPosToUVW(pos - 0.5 * DT_SIM * v0), 0.0).xyz;
+    vec3 prevPos = pos - DT_SIM * vMid;
+    vec3 uvwFwd = worldPosToUVW(pos + DT_SIM * v0);
+
+    vec3 velStar = texelFetch(uVelStar, gid, 0).xyz;
+    vec3 velMC = velStar + 0.5 * (v0 - textureLod(uVelStar, uvwFwd, 0.0).xyz);
+    vec4 thOrig = texelFetch(uThermoOrig, gid, 0);
+    vec4 thStar = texelFetch(uThermoStar, gid, 0);
+    vec3 thMC = thStar.xyz + 0.5 * (thOrig.xyz - textureLod(uThermoStar, uvwFwd, 0.0).xyz);
+
+    ivec3 c0 = ivec3(floor(clamp(prevPos / CELL - 0.5, vec3(0.0), vec3(GRID - 2))));
+    vec3 vMin = vec3(1e9), vMax = vec3(-1e9), tMin = vec3(1e9), tMax = vec3(-1e9);
+    for (int dz = 0; dz <= 1; ++dz)
+        for (int dy = 0; dy <= 1; ++dy)
+            for (int dx = 0; dx <= 1; ++dx) {
+                ivec3 nb = c0 + ivec3(dx, dy, dz);
+                vec3 vn = texelFetch(uVelOrig, nb, 0).xyz;
+                vec3 tn = texelFetch(uThermoOrig, nb, 0).xyz;
+                vMin = min(vMin, vn); vMax = max(vMax, vn);
+                tMin = min(tMin, tn); tMax = max(tMax, tn);
+            }
+
+    vec3 velF = clamp(velMC, vMin, vMax);
+    vec3 th3F = clamp(thMC, tMin, tMax);
+    vec4 thF = vec4(th3F.x, max(th3F.y, 0.0), max(th3F.z, 0.0), max(thStar.w, 0.0));
+    if (gid.x <= 1 || gid.x >= GRID.x - 2 || gid.z <= 1 || gid.z >= GRID.z - 2) {
+        velF = velStar; thF = thStar;
+    }
+    imageStore(uVelOut, gid, vec4(velF, 0.0));
+    imageStore(uThermoOut, gid, thF);
+}
+"""
+
+CS_THERMO_FORCES = CS_COMMON + """
+uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
+uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
+uniform vec4 uLowLayer, uMidLayer;
+uniform vec2 uShiftLow, uShiftMid, uBias;
+uniform float uPhase, uSunUp, uPrecipBoost, uLift, uCapeNorm;
+uniform int uUseGoes;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
+layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
+layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
+
+vec3 lapVel(ivec3 g, vec3 vc) {
+    vec3 s = texelFetch(uVelIn, clamp(g+ivec3(1,0,0), ivec3(0), GRID-1), 0).xyz
+           + texelFetch(uVelIn, clamp(g-ivec3(1,0,0), ivec3(0), GRID-1), 0).xyz
+           + texelFetch(uVelIn, clamp(g+ivec3(0,1,0), ivec3(0), GRID-1), 0).xyz
+           + texelFetch(uVelIn, clamp(g-ivec3(0,1,0), ivec3(0), GRID-1), 0).xyz
+           + texelFetch(uVelIn, clamp(g+ivec3(0,0,1), ivec3(0), GRID-1), 0).xyz
+           + texelFetch(uVelIn, clamp(g-ivec3(0,0,1), ivec3(0), GRID-1), 0).xyz;
+    return s - 6.0 * vc;
+}
+vec4 lapTh(ivec3 g, vec4 tc) {
+    vec4 s = texelFetch(uThermoIn, clamp(g+ivec3(1,0,0), ivec3(0), GRID-1), 0)
+           + texelFetch(uThermoIn, clamp(g-ivec3(1,0,0), ivec3(0), GRID-1), 0)
+           + texelFetch(uThermoIn, clamp(g+ivec3(0,1,0), ivec3(0), GRID-1), 0)
+           + texelFetch(uThermoIn, clamp(g-ivec3(0,1,0), ivec3(0), GRID-1), 0)
+           + texelFetch(uThermoIn, clamp(g+ivec3(0,0,1), ivec3(0), GRID-1), 0)
+           + texelFetch(uThermoIn, clamp(g-ivec3(0,0,1), ivec3(0), GRID-1), 0);
+    return s - 6.0 * tc;
+}
+
+void main() {
+    ivec3 gid = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(gid, GRID))) return;
+    vec4 env0 = texelFetch(uEnvTex, ivec2(gid.y, 0), 0);
+    vec4 env1 = texelFetch(uEnvTex, ivec2(gid.y, 1), 0);
+    float pHpa = env0.x, exner = env0.y, th0 = env0.z, qvs0 = env0.w;
+    float U_tgt = env1.x, W_tgt = env1.y, rh_env = env1.z, windW = env1.w;
+
+    vec4 th = texelFetch(uThermoIn, gid, 0);
+    vec3 vel = texelFetch(uVelIn, gid, 0).xyz;
+    float qr = max(texelFetch(uPrecipIn, gid, 0).r, 0.0);
+    if (!isFluidCell(gid, GRID, CELL, uTerrainTex)) {
+        imageStore(uVelOut, gid, vec4(0.0));
+        imageStore(uThermoOut, gid, vec4(0.0, th.y, 0.0, 0.0));
+        imageStore(uPrecipOut, gid, vec4(0.0));
+        return;
+    }
+
+    vel += 0.08 * lapVel(gid, vel);
+    th  += 0.06 * lapTh(gid, th);
+
+    float th_p = th.x, qv = max(th.y, 0.0), qc = max(th.z, 0.0), qi = max(th.w, 0.0);
+    float yc = (float(gid.y) + 0.5) * CELL.y;
+
+    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float qsw = qsatWater(tempK, pHpa);
+    float dqw = max((qv - qsw) / (1.0 + (LV * LV * qsw) / (CP * RV * tempK * tempK)), -qc);
+    qv = max(qv - dqw, 0.0); qc = max(qc + dqw, 0.0); th_p += (LV / (CP * exner)) * dqw;
+
+    tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float tc = tempK - 273.15;
+    if (tc < -2.0) {
+        if (tc < -38.0 && qc > 0.0) {
+            qi += qc; th_p += (LF / (CP * exner)) * qc; qc = 0.0;
+        } else if (qc > 1e-6) {
+            float dF = qc * (1.0 - exp(-0.004 * sstep(-4.0, -34.0, tc) * DT_SIM));
+            qc -= dF; qi += dF; th_p += (LF / (CP * exner)) * dF;
+        }
+        float qsi = qsatIce(tempK, pHpa);
+        if (qi > 1e-6 || qv > qsi * 1.04) {
+            float act = clamp(0.18 + 0.82 * sstep(-6.0, -25.0, tc), 0.0, 1.0);
+            float dqi = max((qv - qsi) / (1.0 + (LS * LS * qsi) / (CP * RV * tempK * tempK)) * act * 0.45, -qi);
+            qv = max(qv - dqi, 0.0); qi = max(qi + dqi, 0.0); th_p += (LS / (CP * exner)) * dqi;
+        }
+    } else if (tc > 0.5 && qi > 0.0) {
+        float melt = qi * (1.0 - exp(-0.025 * (tc - 0.5) * DT_SIM));
+        qi -= melt; qc += 0.65 * melt; qr += 0.35 * melt; th_p -= (LF / (CP * exner)) * melt;
+    }
+
+    float qAutoEff = Q_AUTO * mix(1.0, 0.52, clamp(uPrecipBoost, 0.0, 1.0));
+    float qTot = qc + 0.75 * qi;
+    float autoC = max(qTot - qAutoEff, 0.0) * (1.0 - exp(-K_AUTO * (1.0 + 1.9 * uPrecipBoost) * DT_SIM));
+    float fLiq = (qTot > 1e-7) ? (qc / qTot) : 1.0;
+    float dAC = min(qc, autoC * fLiq), dAI = min(qi, autoC * (1.0 - fLiq));
+    qc -= dAC; qi -= dAI;
+    float accC = min(qc, 1.8 * qc * qr * DT_SIM), accI = min(qi, 1.4 * qi * qr * DT_SIM);
+    qc -= accC; qi -= accI; qr += dAC + dAI + accC + accI;
+    if (qr > 1e-6 && qv < qsw) {
+        float evap = min(qr, min((qsw - qv) * 0.45, 0.00058 * sqrt(qr) * (1.0 - qv / max(qsw, 1e-6)) * DT_SIM));
+        qr -= evap; qv += evap; th_p -= (LV / (CP * exner)) * evap;
+    }
+
+    bool nearG = !isFluidCell(gid - ivec3(0, 1, 0), GRID, CELL, uTerrainTex);
+    vec2 uv = (vec2(gid.xz) + 0.5) / vec2(GRID.xz);
+    vec2 gisUV = cellToGISUV(gid.xz, GRID.xz);
+    if (nearG) {
+        float heatW = textureLod(uTerrainTex, gisUV, 0.0).a;
+        float hp = 0.75 + 0.50 * clamp(textureLod(uPatternTex, uv * 2.0, 0.0).g, -1.0, 1.0);
+        float solarTerm = max(uSunUp, 0.0) * heatW - 0.03 * (1.0 - clamp(uSunUp * 4.0, 0.0, 1.0));
+        th_p += DT_SIM * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
+    }
+
+    float c = cos(uPhase), s = sin(uPhase), rh_tgt = rh_env;
+    vec4 goes = textureLod(uGoesTex, gisUV, 0.0);
+    if (uUseGoes == 1 && goes.r < 0.25) {
+        rh_tgt = min(rh_tgt, 0.78);
+    } else if (uUseGoes == 1 && goes.g > 0.35 && goes.b > 450.0) {
+        vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
+        float gPat = c * pL.x + s * pL.y;
+        float base = clamp(min(uLowLayer.x, goes.b - 550.0), 550.0, 2200.0);
+        float top = clamp(goes.b + 160.0 * gPat, base + 380.0, DOMAIN.y - 350.0);
+        float win = sstep(base - 180.0, base + 140.0, yc) * (1.0 - sstep(top - 160.0, top + 200.0, yc));
+        rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * (0.40 + 0.80 * goes.a + 0.35 * gPat) + uBias.x), win);
+    } else {
+        float satB = (uUseGoes == 1) ? (0.25 * goes.a) : 0.0;
+        if (uLowLayer.z > 0.02) {
+            vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
+            float exc = (c * pL.x + s * pL.y + satB) - uLowLayer.w;
+            float top = uLowLayer.x + uLowLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
+            float win = sstep(uLowLayer.x - 160.0, uLowLayer.x + 120.0, yc) * (1.0 - sstep(top - 140.0, top + 200.0, yc));
+            rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.x), win);
+        }
+        if (uMidLayer.z > 0.02) {
+            vec2 pM = textureLod(uPatternTex, fract(uv - uShiftMid), 0.0).ba;
+            float exc = (c * pM.x + s * pM.y + satB) - uMidLayer.w;
+            float top = uMidLayer.x + uMidLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
+            float win = sstep(uMidLayer.x - 200.0, uMidLayer.x + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 220.0, yc));
+            rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + 0.85 * NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.y), win);
+        }
+    }
+
+    vec2 pSub = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
+    float baseJitter = clamp((c * pSub.x + s * pSub.y) * 0.75, -1.0, 1.0) * 130.0;
+    float subLo = max(uLowLayer.x - 260.0 + baseJitter, 420.0);
+    float subHi = max(uLowLayer.x - 40.0 + baseJitter, subLo + 220.0);
+    float subCloud = 1.0 - sstep(subLo, subHi, yc);
+    rh_tgt = mix(rh_tgt, min(rh_tgt, 0.82), subCloud);
+
+    float edgeD = float(min(min(gid.x, GRID.x - 1 - gid.x), min(gid.z, GRID.z - 1 - gid.z)));
+    float latSp = 1.0 - sstep(0.0, 4.5, edgeD);
+    float topSp = 0.24 * sstep(DOMAIN.y - 950.0, DOMAIN.y, yc);
+
+    float qswLoc = qsatWater(clamp((th0 + th_p) * exner, 190.0, 330.0), pHpa);
+    float qt_tgt = min(rh_tgt, 1.0) * qswLoc + max(rh_tgt - 1.0, 0.0) * qvs0;
+    float qRate = mix(DT_SIM / TAU_Q, 0.38, latSp);
+    float dQt = (qt_tgt - (qv + qc + qi)) * qRate;
+    if (dQt >= 0.0) {
+        qv += dQt;
+    } else {
+        float dry = -dQt;
+        float qCond = qc + qi;
+        if (rh_tgt < 0.93 && qCond > 1e-6) {
+            float cut = min(qCond, dry * 0.42);
+            float fC = qc / qCond;
+            qc -= cut * fC;
+            qi -= cut * (1.0 - fC);
+            dry -= cut;
+        }
+        qv = max(qv - dry, 0.0);
+    }
+    th_p = clamp(th_p * (1.0 - DT_SIM / 360.0) * (1.0 - topSp) * (1.0 - 0.35 * latSp), -10.0, 10.0);
+
+    float wRel = mix(windW * (DT_SIM / TAU_WIND), 0.45, latSp);
+    vel.x += (U_tgt - vel.x) * wRel;
+    vel.z += (W_tgt - vel.z) * wRel;
+    float buoy = G_ACCEL * (th_p / max(th0, 200.0) + 0.608 * (qv - rh_env * qvs0) - qc - qi - qr);
+    vel.y = (vel.y + clamp(buoy, -0.25, 0.25) * DT_SIM) * (1.0 - topSp) * (1.0 - 0.45 * latSp) / (1.0 + DT_SIM / 95.0);
+
+    if (nearG) {
+        ivec2 xl = ivec2(max(gid.x - 1, 0), gid.z), xr = ivec2(min(gid.x + 1, GRID.x - 1), gid.z);
+        ivec2 zd = ivec2(gid.x, max(gid.z - 1, 0)), zu = ivec2(gid.x, min(gid.z + 1, GRID.z - 1));
+        float dhdx = (terrainAtCell(xr, GRID.xz, uTerrainTex) - terrainAtCell(xl, GRID.xz, uTerrainTex)) / (float(xr.x - xl.x) * CELL.x);
+        float dhdz = (terrainAtCell(zu, GRID.xz, uTerrainTex) - terrainAtCell(zd, GRID.xz, uTerrainTex)) / (float(zu.y - zd.y) * CELL.z);
+        vel.y = mix(vel.y, uLift * clamp(vel.x * dhdx + vel.z * dhdz, -4.5, 4.5), 0.50);
+    }
+    if (gid.y == GRID.y - 1) vel.y = 0.0;
+
+    imageStore(uVelOut, gid, vec4(clamp(vel.x, -36.0, 36.0), clamp(vel.y, -10.0, 10.0), clamp(vel.z, -36.0, 36.0), 0.0));
+    imageStore(uThermoOut, gid, vec4(th_p, qv, qc, qi));
+    imageStore(uPrecipOut, gid, vec4(qr, 0.0, 0.0, 0.0));
+}
+"""
+
+CS_VORTICITY = CS_COMMON + """
+uniform sampler3D uVelIn;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVortOut;
+vec3 fv(ivec3 c) { return texelFetch(uVelIn, clamp(c, ivec3(0), GRID - 1), 0).xyz; }
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, GRID))) return;
+    vec3 xp = fv(g+ivec3(1,0,0)), xm = fv(g-ivec3(1,0,0));
+    vec3 yp = fv(g+ivec3(0,1,0)), ym = fv(g-ivec3(0,1,0));
+    vec3 zp = fv(g+ivec3(0,0,1)), zm = fv(g-ivec3(0,0,1));
+    vec3 w = vec3((yp.z-ym.z)/(2.0*CELL.y) - (zp.y-zm.y)/(2.0*CELL.z),
+                  (zp.x-zm.x)/(2.0*CELL.z) - (xp.z-xm.z)/(2.0*CELL.x),
+                  (xp.y-xm.y)/(2.0*CELL.x) - (yp.x-ym.x)/(2.0*CELL.y));
+    imageStore(uVortOut, g, vec4(w, length(w)));
+}
+"""
+
+CS_VORT_DIV = CS_COMMON + """
+uniform sampler3D uVelIn, uVortIn;
+uniform sampler2D uTerrainTex;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
+layout(r32f,    binding = 1) writeonly uniform image3D uRhsOut;
+float fwm(ivec3 c) { return texelFetch(uVortIn, clamp(c, ivec3(0), GRID - 1), 0).w; }
+vec3 fvo(ivec3 c) {
+    if (c.y < 0 || c.y >= GRID.y) return vec3(0.0);
+    ivec3 cc = clamp(c, ivec3(0), GRID - 1);
+    return isFluidCell(cc, GRID, CELL, uTerrainTex) ? texelFetch(uVelIn, cc, 0).xyz : vec3(0.0);
+}
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, GRID))) return;
+    if (!isFluidCell(g, GRID, CELL, uTerrainTex)) {
+        imageStore(uVelOut, g, vec4(0.0)); imageStore(uRhsOut, g, vec4(0.0)); return;
+    }
+    vec3 vel = texelFetch(uVelIn, g, 0).xyz, w = texelFetch(uVortIn, g, 0).xyz;
+    vec3 gr = vec3((fwm(g+ivec3(1,0,0))-fwm(g-ivec3(1,0,0)))/(2.0*CELL.x),
+                   (fwm(g+ivec3(0,1,0))-fwm(g-ivec3(0,1,0)))/(2.0*CELL.y),
+                   (fwm(g+ivec3(0,0,1))-fwm(g-ivec3(0,0,1)))/(2.0*CELL.z));
+    vel += (DT_SIM * VORT_EPS * pow(CELL.x * CELL.y * CELL.z, 1.0 / 3.0)) * cross(gr / (length(gr) + 1e-10), w);
+    if (g.y == GRID.y - 1) vel.y = 0.0;
+    float div = (fvo(g+ivec3(1,0,0)).x - fvo(g-ivec3(1,0,0)).x)/(2.0*CELL.x)
+              + (fvo(g+ivec3(0,1,0)).y - fvo(g-ivec3(0,1,0)).y)/(2.0*CELL.y)
+              + (fvo(g+ivec3(0,0,1)).z - fvo(g-ivec3(0,0,1)).z)/(2.0*CELL.z);
+    imageStore(uVelOut, g, vec4(vel, 0.0));
+    imageStore(uRhsOut, g, vec4(-div, 0.0, 0.0, 0.0));
+}
+"""
+
+CS_RBGS = CS_COMMON + """
+uniform sampler3D uRhsIn;
+uniform sampler2D uTerrainTex;
+uniform ivec3 uGridDim;
+uniform vec3 uCellDim;
+uniform int uParity;
+layout(r32f, binding = 0) uniform image3D uPresIO;
+
+void accNb(ivec3 nb, float w, inout float diag, inout float sumN) {
+    if (nb.y < 0 || nb.y >= uGridDim.y) return;
+    if (nb.x < 0 || nb.x >= uGridDim.x || nb.z < 0 || nb.z >= uGridDim.z) { diag += w; return; }
+    if (!isFluidCell(nb, uGridDim, uCellDim, uTerrainTex)) return;
+    diag += w; sumN += w * imageLoad(uPresIO, nb).r;
+}
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, uGridDim)) || (((g.x + g.y + g.z) & 1) != uParity)) return;
+    if (!isFluidCell(g, uGridDim, uCellDim, uTerrainTex)) { imageStore(uPresIO, g, vec4(0.0)); return; }
+    float wx = 1.0/(uCellDim.x*uCellDim.x), wy = 1.0/(uCellDim.y*uCellDim.y), wz = 1.0/(uCellDim.z*uCellDim.z);
+    float diag = 0.0, sumN = 0.0;
+    accNb(g+ivec3(1,0,0), wx, diag, sumN); accNb(g-ivec3(1,0,0), wx, diag, sumN);
+    accNb(g+ivec3(0,1,0), wy, diag, sumN); accNb(g-ivec3(0,1,0), wy, diag, sumN);
+    accNb(g+ivec3(0,0,1), wz, diag, sumN); accNb(g-ivec3(0,0,1), wz, diag, sumN);
+    float rhs = texelFetch(uRhsIn, g, 0).r;
+    imageStore(uPresIO, g, vec4(diag > 1e-12 ? (rhs + sumN) / diag : 0.0, 0.0, 0.0, 0.0));
+}
+"""
+
+CS_MG_RESTRICT = CS_COMMON + """
+uniform sampler3D uPresFine, uRhsFine;
+uniform sampler2D uTerrainTex;
+layout(r32f, binding = 0) writeonly uniform image3D uCoarseRhs;
+layout(r32f, binding = 1) writeonly uniform image3D uCoarseErr;
+
+float fineRes(ivec3 c) {
+    if (!isFluidCell(c, GRID, CELL, uTerrainTex)) return 0.0;
+    float wx = 1.0/(CELL.x*CELL.x), wy = 1.0/(CELL.y*CELL.y), wz = 1.0/(CELL.z*CELL.z);
+    ivec3 offs[6] = ivec3[6](ivec3(1,0,0),ivec3(-1,0,0),ivec3(0,1,0),ivec3(0,-1,0),ivec3(0,0,1),ivec3(0,0,-1));
+    float ws[6] = float[6](wx, wx, wy, wy, wz, wz);
+    float diag = 0.0, sumN = 0.0;
+    for (int i = 0; i < 6; ++i) {
+        ivec3 nb = c + offs[i];
+        if (nb.y < 0 || nb.y >= GRID.y) continue;
+        if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z) { diag += ws[i]; continue; }
+        if (!isFluidCell(nb, GRID, CELL, uTerrainTex)) continue;
+        diag += ws[i]; sumN += ws[i] * texelFetch(uPresFine, nb, 0).r;
+    }
+    return texelFetch(uRhsFine, c, 0).r - (diag * texelFetch(uPresFine, c, 0).r - sumN);
+}
+void main() {
+    ivec3 cid = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(cid, ivec3(CNX, CNY, CNZ)))) return;
+    float sumR = 0.0; int cnt = 0;
+    for (int dz = 0; dz < 2; ++dz)
+        for (int dy = 0; dy < 2; ++dy)
+            for (int dx = 0; dx < 2; ++dx) {
+                ivec3 f = cid * 2 + ivec3(dx, dy, dz);
+                if (isFluidCell(f, GRID, CELL, uTerrainTex)) { sumR += fineRes(f); cnt++; }
+            }
+    imageStore(uCoarseRhs, cid, vec4(cnt > 0 ? sumR / float(cnt) : 0.0, 0.0, 0.0, 0.0));
+    imageStore(uCoarseErr, cid, vec4(0.0));
+}
+"""
+
+CS_MG_PROLONG = CS_COMMON + """
+uniform sampler3D uCoarseErr;
+uniform sampler2D uTerrainTex;
+layout(r32f, binding = 0) uniform image3D uPresFine;
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, GRID)) || !isFluidCell(g, GRID, CELL, uTerrainTex)) return;
+    float corr = textureLod(uCoarseErr, (vec3(g) + 0.5) / vec3(GRID), 0.0).r;
+    imageStore(uPresFine, g, vec4(imageLoad(uPresFine, g).r + corr, 0.0, 0.0, 0.0));
+}
+"""
+
+CS_PROJECT_PACK = CS_COMMON + """
+uniform sampler3D uVelIn, uPresIn, uThermoIn, uPrecipIn;
+uniform sampler2D uTerrainTex;
+layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
+layout(rgba16f, binding = 1) writeonly uniform image3D uCloudSnapOut;
+
+float pGrad(ivec3 nb, float pC) {
+    if (nb.y < 0 || nb.y >= GRID.y) return pC;
+    if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z) return 0.0;
+    return isFluidCell(nb, GRID, CELL, uTerrainTex) ? texelFetch(uPresIn, nb, 0).r : pC;
+}
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, GRID))) return;
+    bool fl = isFluidCell(g, GRID, CELL, uTerrainTex);
+    vec4 th = texelFetch(uThermoIn, g, 0);
+    float qr = texelFetch(uPrecipIn, g, 0).r;
+    float qc_g = fl ? clamp(th.z * 1000.0, 0.0, 6.0) : 0.0;
+    float qi_g = fl ? clamp(th.w * 1000.0, 0.0, 6.0) : 0.0;
+    float qr_g = fl ? clamp(qr * 1000.0, 0.0, 6.0) : 0.0;
+    if (g.y == 0 || g.y == GRID.y - 1) { qc_g = 0.0; qi_g = 0.0; }
+    imageStore(uCloudSnapOut, g, vec4(qc_g, qi_g, qr_g, 0.0));
+    if (!fl) { imageStore(uVelOut, g, vec4(0.0)); return; }
+
+    float pC = texelFetch(uPresIn, g, 0).r;
+    vec3 vel = texelFetch(uVelIn, g, 0).xyz;
+    vel.x -= (pGrad(g+ivec3(1,0,0), pC) - pGrad(g-ivec3(1,0,0), pC)) / (2.0 * CELL.x);
+    vel.y -= (pGrad(g+ivec3(0,1,0), pC) - pGrad(g-ivec3(0,1,0), pC)) / (2.0 * CELL.y);
+    vel.z -= (pGrad(g+ivec3(0,0,1), pC) - pGrad(g-ivec3(0,0,1), pC)) / (2.0 * CELL.z);
+    if (g.y == GRID.y - 1) vel.y = 0.0;
+    imageStore(uVelOut, g, vec4(vel, 0.0));
+}
+"""
+
+CS_COLUMN_PROBE = """
+layout(local_size_x = NY, local_size_y = 1, local_size_z = 1) in;
+uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
+uniform sampler2D uEnvTex;
+uniform ivec2 uProbeXZ;
+layout(rgba32f, binding = 0) writeonly uniform image2D uProbeOut;
+
+float qsatW(float tempK, float pHpa) {
+    float tc = clamp(tempK - 273.15, -75.0, 55.0);
+    float es = 6.1094 * exp((17.625 * tc) / (tc + 243.04));
+    return (EPS_GAS * es) / max(pHpa - es, 1.5);
+}
+void main() {
+    int j = int(gl_GlobalInvocationID.x);
+    if (j >= NY) return;
+    int cx = clamp(uProbeXZ.x, 1, NX - 2);
+    int cz = clamp(uProbeXZ.y, 1, NZ - 2);
+    vec4 thS = vec4(0.0); float wS = 0.0, qrS = 0.0;
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dx = -1; dx <= 1; ++dx) {
+            ivec3 c = ivec3(cx + dx, j, cz + dz);
+            thS += texelFetch(uThermoIn, c, 0);
+            wS += texelFetch(uVelIn, c, 0).y;
+            qrS += texelFetch(uPrecipIn, c, 0).r;
+        }
+    vec4 th = thS / 9.0;
+    vec4 env0 = texelFetch(uEnvTex, ivec2(j, 0), 0);
+    float tempK = clamp((env0.z + th.x) * env0.y, 190.0, 330.0);
+    float tc = tempK - 273.15;
+    float rh = clamp(th.y / max(qsatW(tempK, env0.x), 1e-6), 0.02, 1.0);
+    float gam = log(rh) + (17.27 * tc) / max(237.3 + tc, 15.0);
+    float td = (237.3 * gam) / max(17.27 - gam, 0.5);
+    imageStore(uProbeOut, ivec2(j, 0), vec4(tc, td, wS / 9.0, th.z * 1000.0));
+    imageStore(uProbeOut, ivec2(j, 1), vec4(th.w * 1000.0, (qrS / 9.0) * 1000.0, rh * 100.0, env0.x));
+}
+"""
+
+CS_COVER = """
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+uniform sampler3D uThermoIn;
+layout(rgba32f, binding = 0) writeonly uniform image2D uCoverOut;
+void main() {
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(id, ivec2(16)))) return;
+    int cx = 6 + (id.x * (NX - 12)) / 16;
+    int cz = 6 + (id.y * (NZ - 12)) / 16;
+    int splitY = int(3000.0 / DY);
+    float lowMax = 0.0, midMax = 0.0;
+    for (int j = 1; j < NY - 1; ++j) {
+        vec4 th = texelFetch(uThermoIn, ivec3(cx, j, cz), 0);
+        float q = th.z + th.w;
+        if (j < splitY) lowMax = max(lowMax, q);
+        else midMax = max(midMax, q);
+    }
+    imageStore(uCoverOut, id, vec4(lowMax > CLOUD_VIS ? 1.0 : 0.0, midMax > CLOUD_VIS ? 1.0 : 0.0, 0.0, 0.0));
+}
+"""
+
+
+# =============================================================================
+# 5. SHADERS DE RENDERIZADO (NUBES ESCULPIDAS + CIRROS + CIUDAD + LLUVIA FRÍA)
+# =============================================================================
+
+FULLSCREEN_VERT = """
+out vec2 vUV;
+void main() {
+    vUV = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(vUV * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+RENDER_COMMON = """
+#define PI 3.14159265359
+uniform vec3 uDomain, uCamPos, uSunDir, uLightDir, uDrift, uNightSky;
+uniform mat3 uCamRot;
+uniform vec2 uTan;
+uniform float uBlend;
+uniform int uDetail;
+uniform sampler2D uLutR, uLutM;
+uniform sampler3D uCloudPrev, uCloudCurr, uNoise;
+
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+vec3 rayFromUV(vec2 uv) { return normalize(uCamRot * vec3((uv * 2.0 - 1.0) * uTan, -1.0)); }
+float hgPhase(float mu, float g) {
+    float g2 = g * g;
+    return (1.0 - g2) / (4.0 * PI * pow(max(1.0 + g2 - 2.0 * g * mu, 1e-4), 1.5));
+}
+vec3 skyRadiance(vec3 d) {
+    float el = asin(clamp(d.y, -1.0, 1.0));
+    float c = dot(d.xz, uSunDir.xz) / max(length(d.xz) * length(uSunDir.xz), 1e-5);
+    vec2 uv = vec2(acos(clamp(c, -1.0, 1.0)) / PI, 0.5 + 0.5 * sign(el) * sqrt(abs(el) / (0.5 * PI)));
+    float mu = dot(d, uSunDir), g = 0.76;
+    float ray = (3.0 / (16.0 * PI)) * (1.0 + mu * mu);
+    float mie = (3.0 / (8.0 * PI)) * (1.0 - g*g) * (1.0 + mu*mu) / ((2.0 + g*g) * pow(max(1.0 + g*g - 2.0*g*mu, 1e-4), 1.5));
+    return textureLod(uLutR, uv, 0.0).rgb * ray + textureLod(uLutM, uv, 0.0).rgb * mie
+         + uNightSky * (1.65 - clamp(d.y, 0.0, 1.0));
+}
+vec3 sampleHyd(vec3 p) {
+    if (p.y <= 0.0 || p.y >= uDomain.y) return vec3(0.0);
+    vec2 rXZ = p.xz / uDomain.xz + 0.5;
+    vec2 uMir = 1.0 - abs(mod(rXZ, 2.0) - 1.0);
+    vec2 pad = 0.5 / vec2(float(NX), float(NZ));
+    uMir = clamp(uMir, pad, 1.0 - pad);
+    vec3 uvw = vec3(uMir.x, p.y / uDomain.y, uMir.y);
+    vec3 hyd = mix(textureLod(uCloudPrev, uvw, 0.0).rgb, textureLod(uCloudCurr, uvw, 0.0).rgb, uBlend);
+    float topFade = 1.0 - smoothstep(uDomain.y - 450.0, uDomain.y - 30.0, p.y);
+    return hyd * topFade;
+}
+// Esculpido volumétrico multi-octava Perlin-Worley con domain warping turbulento
+vec2 cloudSigmas(vec3 p, bool fine) {
+    vec3 hyd = sampleHyd(p);
+    float ql = hyd.x, qi = hyd.y;
+    if (ql + qi < 0.004) return vec2(0.0);
+    if (fine && uDetail == 1) {
+        vec3 pW = (p - uDrift) / NOISE_TILE;
+        vec4 n = textureLod(uNoise, pW, 0.0);
+        vec3 warp = (n.gbr - 0.5) * 0.16;
+        vec4 n2 = textureLod(uNoise, pW * 2.65 + warp, 0.0);
+        if (ql > 0.004) {
+            float baseN = mix(n.r, n2.r, 0.36);
+            float erodeN = mix(n.g, n2.a, 0.52);
+            float s = clamp(ql / 0.34, 0.0, 1.0);
+            float er = clamp(0.76 * (1.0 - baseN) + 0.40 * (1.0 - erodeN) - 0.16, 0.0, 0.90);
+            float shaped = clamp((s - er) / max(1.0 - er, 0.07), 0.0, 1.0);
+            ql = shaped * max(ql, 0.34) * (0.48 + 1.06 * baseN);
+            float edge = 1.0 - smoothstep(0.14, 0.85, shaped);
+            ql *= mix(1.0, 0.52 + 0.78 * n2.a, edge);
+        }
+        if (qi > 0.004) {
+            float sI = clamp(qi / 0.24, 0.0, 1.0);
+            float erI = clamp(0.58 * (1.0 - mix(n.b, n2.b, 0.35)), 0.0, 0.72);
+            qi = clamp((sI - erI) / max(1.0 - erI, 0.12), 0.0, 1.0) * max(qi, 0.24);
+        }
+    }
+    return vec2(ql * EXT_LIQ, qi * EXT_ICE);
+}
+"""
+
+LUT_FRAG = """
+in vec2 vUV;
+layout(location = 0) out vec4 oRayleigh;
+layout(location = 1) out vec4 oMie;
+uniform float uSunY, uAltitude;
+const float PI = 3.14159265359, RE = 6360e3, RT = 6460e3;
+const vec3 BR = vec3(5.802e-6, 13.558e-6, 33.1e-6), BO = vec3(0.650e-6, 1.881e-6, 0.085e-6);
+const float BMS = 3.996e-6, BME = 4.44e-6;
+
+vec3 atmDens(vec3 p) {
+    float h = max(length(p) - RE, 0.0);
+    return vec3(exp(-h / 8000.0), exp(-h / 1200.0), max(0.0, 1.0 - abs(h - 25000.0) / 15000.0));
+}
+float toTop(vec3 p, vec3 d) { float b = dot(p, d); return -b + sqrt(max(b*b - dot(p, p) + RT*RT, 0.0)); }
+void main() {
+    float s = vUV.y * 2.0 - 1.0, el = sign(s) * s * s * 0.5 * PI, az = vUV.x * PI;
+    vec3 sun = vec3(sqrt(max(1.0 - uSunY*uSunY, 0.0)), uSunY, 0.0);
+    vec3 rd = vec3(cos(el) * cos(az), sin(el), cos(el) * sin(az));
+    vec3 ro = vec3(0.0, RE + uAltitude, 0.0);
+    float tMax = toTop(ro, rd), b = dot(ro, rd), disc = b*b - dot(ro, ro) + RE*RE;
+    if (b < 0.0 && disc > 0.0) tMax = -b - sqrt(disc);
+    vec3 vOD = vec3(0.0), R = vec3(0.0), M = vec3(0.0);
+    for (int i = 0; i < 24; ++i) {
+        float a = float(i) / 24.0, c = float(i + 1) / 24.0, ds = tMax * (c*c - a*a);
+        vec3 p = ro + rd * (tMax * 0.5 * (a*a + c*c)), d = atmDens(p) * ds;
+        vOD += d;
+        float bs = dot(p, sun);
+        float lit = bs < 0.0 ? smoothstep(RE - 3000.0, RE + 3000.0, sqrt(max(dot(p, p) - bs*bs, 0.0))) : 1.0;
+        if (lit <= 0.0) continue;
+        vec3 sOD = vec3(0.0); float len = toTop(p, sun);
+        for (int j = 0; j < 8; ++j) {
+            float u = float(j) / 8.0, v = float(j + 1) / 8.0;
+            sOD += atmDens(p + sun * (len * 0.5 * (u*u + v*v))) * (len * (v*v - u*u));
+        }
+        vec3 od = vOD - 0.5 * d + sOD;
+        vec3 T = exp(-(BR * od.x + BME * od.y + BO * od.z)) * lit;
+        R += T * d.x; M += T * d.y;
+    }
+    oRayleigh = vec4(R * BR * SUN_I, 1.0);
+    oMie = vec4(M * BMS * SUN_I, 1.0);
+}
+"""
+
+SKY_BG_FRAG = RENDER_COMMON + """
+in vec2 vUV;
+layout(location = 0) out vec4 oColor;
+uniform sampler2D uGoesReg;
+uniform vec3 uMoonDir, uSunDisk, uCirrusLight;
+uniform vec2 uCirrusDrift, uUpperWindDir;
+uniform float uCirrusCover, uCirrusThr, uCirrusAlt, uNight;
+uniform int uUseGoes;
+
+void main() {
+    vec3 ro = uCamPos, rd = rayFromUV(vUV);
+    vec3 col = skyRadiance(rd.y < 0.004 ? normalize(vec3(rd.x, 0.004, rd.z)) : rd);
+
+    if (uNight > 0.02 && rd.y > 0.0) {
+        vec3 g = rd * 260.0;
+        float r = fract(sin(dot(floor(g), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+        if (r > 0.9955)
+            col += vec3(0.055, 0.062, 0.080) * uNight * (1.0 - smoothstep(0.04, 0.34, length(fract(g) - 0.5))) * smoothstep(0.0, 0.18, rd.y);
+    }
+    col += uSunDisk * smoothstep(0.999976, 0.999988, dot(rd, uSunDir));
+    float mm = dot(rd, uMoonDir);
+    if (mm > 0.999968) {
+        vec3 off = (rd - uMoonDir * mm) / 0.0075;
+        float r2 = dot(off, off);
+        if (r2 < 1.0) {
+            vec3 nM = off - uMoonDir * sqrt(1.0 - r2);
+            col += vec3(0.55, 0.54, 0.50) * (0.015 + max(dot(nM, uSunDir), 0.0)) * (1.0 - smoothstep(0.84, 1.0, sqrt(r2)));
+        }
+    }
+
+    // Manto alto de cirros/cirrostratos estirado por el viento real en 200-300 hPa
+    if (rd.y > 0.012 && ro.y < uCirrusAlt) {
+        float t = (uCirrusAlt - ro.y) / rd.y;
+        vec2 xzRaw = ro.xz + rd.xz * t;
+        vec2 xz = xzRaw - uCirrusDrift;
+        vec2 wDir = uUpperWindDir;
+        vec2 wPerp = vec2(-wDir.y, wDir.x);
+        vec2 xzRot = vec2(dot(xz, wDir), dot(xz, wPerp));
+        xzRot += 320.0 * (textureLod(uNoise, vec3(xzRot / 42000.0, 0.31), 0.0).bg - 0.5);
+
+        float a = textureLod(uNoise, vec3(xzRot.x / 54000.0, xzRot.y / 22000.0, 0.21), 0.0).b;
+        float b = textureLod(uNoise, vec3(xzRot.x / 19000.0, xzRot.y / 7200.0, 0.67), 0.0).b;
+        float streak = textureLod(uNoise, vec3(xzRot.x / 26000.0, xzRot.y / 4200.0, 0.43), 0.0).b;
+
+        float dens = 0.0, thick = 0.0;
+        if (uUseGoes == 1) {
+            vec2 regUV = clamp((xzRaw - uCirrusDrift * 0.20) / REG_SPAN + 0.5, vec2(0.002), vec2(0.998));
+            vec2 gr = textureLod(uGoesReg, regUV, 0.0).rg;
+            thick = gr.g;
+            dens = clamp(gr.r * (0.74 + 0.30 * mix(a, streak, 0.45)), 0.0, 0.88);
+        } else if (uCirrusCover > 0.01) {
+            dens = smoothstep(uCirrusThr - 0.08, uCirrusThr + 0.32, mix(a, b, 0.38)) * (0.52 + 0.36 * streak);
+        }
+
+        dens *= smoothstep(0.015, 0.14, rd.y) * exp(-t / 115000.0);
+        if (dens > 0.002) {
+            float selfShade = 1.0 - 0.38 * thick;
+            vec3 lit = uCirrusLight * selfShade * (0.28 * hgPhase(dot(rd, uLightDir), 0.62) + 0.032)
+                     + skyRadiance(vec3(0.0, 1.0, 0.0)) * (0.50 - 0.14 * thick);
+            col = mix(col, lit, dens);
+        }
+    }
+    oColor = vec4(col, 85.0);
+}
+"""
+
+TERRAIN_VERT = """
+in vec2 in_xz;
+uniform sampler2D uTerrain;
+uniform mat4 uViewProj;
+out vec3 vWorldPos;
+out vec2 vTerrUV;
+
+void main() {
+    vec2 uv = clamp(in_xz / TERRAIN_SPAN + 0.5, vec2(0.0005), vec2(0.9995));
+    float h = textureLod(uTerrain, uv, 0.0).r;
+    vWorldPos = vec3(in_xz.x, h, in_xz.y);
+    vTerrUV = uv;
+    gl_Position = uViewProj * vec4(vWorldPos, 1.0);
+}
+"""
+
+TERRAIN_FRAG = RENDER_COMMON + """
+in vec3 vWorldPos;
+in vec2 vTerrUV;
+layout(location = 0) out vec4 oColor;
+uniform sampler2D uTerrain, uBiomes;
+uniform vec3 uGroundLight;
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.53);
+    return fract(p.x * p.y);
+}
+void main() {
+    vec3 p = vWorldPos;
+    vec3 rel = p - uCamPos;
+    float t = length(rel);
+    vec3 rd = rel / max(t, 1e-4);
+
+    vec4 td = textureLod(uTerrain, vTerrUV, 0.0);
+    vec4 bm = textureLod(uBiomes, vTerrUV, 0.0);
+    float urban = td.g, river = clamp(td.b * 2.8, 0.0, 1.0);
+    float forest = bm.r, paramo = bm.g, crop = bm.b, realAlb = bm.a;
+
+    float eUV = max(1.0 / 512.0, (0.0025 * t) / TERRAIN_SPAN);
+    float eM = eUV * TERRAIN_SPAN;
+    float hL = textureLod(uTerrain, vTerrUV - vec2(eUV, 0.0), 0.0).r;
+    float hR = textureLod(uTerrain, vTerrUV + vec2(eUV, 0.0), 0.0).r;
+    float hD = textureLod(uTerrain, vTerrUV - vec2(0.0, eUV), 0.0).r;
+    float hU = textureLod(uTerrain, vTerrUV + vec2(0.0, eUV), 0.0).r;
+    vec3 N = normalize(vec3(hL - hR, 2.0 * eM, hD - hU));
+    float slope = 1.0 - N.y;
+
+    vec2 tex = textureLod(uNoise, vec3(p.xz / 1800.0, 0.37), 0.0).gb;
+    float plots = textureLod(uNoise, vec3(p.xz / 520.0, 0.71), 0.0).g;
+
+    vec3 albedo = mix(vec3(0.075, 0.115, 0.040), vec3(0.028, 0.068, 0.026), clamp(forest, 0.0, 1.0));
+    albedo = mix(albedo, vec3(0.132, 0.122, 0.058), clamp(crop * 0.85, 0.0, 1.0));
+    albedo = mix(albedo, vec3(0.118, 0.102, 0.052), clamp(paramo, 0.0, 1.0));
+    albedo = mix(albedo, vec3(0.092, 0.086, 0.080), smoothstep(0.22, 0.48, slope));
+    albedo *= (0.72 + 0.56 * tex.x) * (0.82 + 0.36 * plots) * clamp(realAlb / 0.17, 0.72, 1.32);
+
+    vec2 pCity = p.xz;
+    if (urban > 0.01) {
+        float zone = smoothstep(0.35, 0.65, tex.x);
+        vec2 warpU = (tex - 0.5) * 95.0;
+        vec2 p1 = mat2(0.92, -0.39, 0.39, 0.92) * (p.xz + warpU);
+        vec2 p2 = mat2(0.64,  0.77, -0.77, 0.64) * (p.xz - warpU * 0.7);
+        pCity = mix(p1, p2, zone);
+
+        vec2 blkUV = pCity / vec2(96.0, 74.0) + vec2(plots - 0.5, tex.y - 0.5) * 0.35;
+        vec2 blkId = floor(blkUV);
+        float hBlk = hash21(blkId);
+        float hRoof = hash21(blkId + vec2(19.3, 47.1));
+        float stX = smoothstep(0.045, 0.13, abs(fract(blkUV.x) - 0.5));
+        float stZ = smoothstep(0.045, 0.13, abs(fract(blkUV.y) - 0.5));
+        float aveX = smoothstep(0.035, 0.085, abs(fract(pCity.x / 420.0) - 0.5));
+        float aveY = smoothstep(0.035, 0.085, abs(fract(pCity.y / 360.0) - 0.5));
+        float isBlock = stX * stZ * aveX * aveY;
+
+        vec3 streetCol = vec3(0.072, 0.074, 0.078) * (0.88 + 0.24 * plots);
+        vec3 roofCol = mix(vec3(0.145, 0.135, 0.125), vec3(0.225, 0.118, 0.075), smoothstep(0.25, 0.80, hRoof));
+        roofCol *= (0.84 + 0.32 * tex.y);
+        vec3 parkCol = vec3(0.048, 0.088, 0.036) * (0.85 + 0.30 * plots);
+        float isPark = smoothstep(0.84, 0.94, hBlk) * smoothstep(0.35, 0.70, plots);
+        vec3 nearCity = mix(streetCol, mix(roofCol, parkCol, isPark), isBlock);
+
+        vec3 farCity = mix(vec3(0.125, 0.102, 0.086), vec3(0.155, 0.122, 0.098), tex.y) * (0.86 + 0.28 * plots);
+        vec3 cityAlb = mix(nearCity, farCity, smoothstep(1400.0, 6500.0, t));
+        albedo = mix(albedo, cityAlb, clamp(urban * 1.15, 0.0, 0.94));
+    }
+    if (river > 0.01) albedo = mix(albedo, vec3(0.018, 0.044, 0.064), river);
+
+    float od = 0.0;
+    if (uLightDir.y > 0.02) {
+        float invS = 1.0 / max(uLightDir.y, 0.18), slab = uDomain.y / 10.0;
+        for (int i = 0; i < 10; ++i) {
+            float yS = (float(i) + 0.5) * slab;
+            if (yS > p.y) {
+                vec2 sg = cloudSigmas(p + uLightDir * ((yS - p.y) * invS), false);
+                od += (sg.x + sg.y) * slab;
+            }
+        }
+        od *= min(invS, 4.0);
+    }
+    float shadow = 0.14 + 0.86 * exp(-0.55 * od);
+    vec3 direct = uGroundLight * max(dot(N, uLightDir), 0.0) * shadow / PI;
+    vec3 col = albedo * (direct + skyRadiance(vec3(0.0, 1.0, 0.0)) * (0.75 + 0.55 * N.y));
+
+    if (river > 0.02) {
+        vec3 refl = reflect(rd, normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.72)));
+        col += skyRadiance(refl) * river * (0.20 + 0.55 * pow(1.0 - max(dot(-rd, N), 0.0), 4.0));
+        col += uGroundLight * pow(max(dot(N, normalize(uLightDir - rd)), 0.0), 96.0) * shadow * river * 0.35;
+    }
+
+    // Alumbrado urbano orgánico: se enciende recién en el crepúsculo civil, sin cuadrícula rígida
+    float duskL = smoothstep(0.015, -0.075, uSunDir.y);
+    if (duskL > 0.005 && urban > 0.02) {
+
+        float blkMask = smoothstep(0.25, 0.75, hash21(floor(pCity / 420.0)));
+        float aveX = 1.0 - smoothstep(0.0, 0.055, abs(fract(pCity.x / 420.0) - 0.5));
+        float aveY = 1.0 - smoothstep(0.0, 0.055, abs(fract(pCity.y / 360.0) - 0.5));
+        float aves = max(aveX, aveY) * blkMask;
+
+        vec2 gId = floor(pCity / 48.0);
+        float rnd = hash21(gId);
+        vec2 jitter = (vec2(hash21(gId + 13.7), hash21(gId + 41.3)) - 0.5) * 0.55;
+        float dLamp = length(fract(pCity / 48.0) - 0.5 - jitter);
+        float dotL = step(0.48, rnd) * (1.0 - smoothstep(0.06, 0.28, dLamp)) * (0.45 + 0.55 * hash21(gId + 7.1));
+
+        float nearD = 1.0 - smoothstep(3200.0, 12500.0, t);
+        float glowFar = 0.22 + 0.26 * tex.y + 0.14 * plots;
+        float lum = mix(glowFar, 0.10 + 0.24 * aves + 0.78 * dotL, nearD);
+        vec3 lCol = mix(vec3(1.00, 0.52, 0.16), vec3(1.00, 0.86, 0.66), step(0.72, rnd) * nearD);
+        col += lCol * (0.046 * lum * pow(urban, 1.2) * duskL);
+    }
+
+    vec3 haze = skyRadiance(normalize(vec3(rd.x, max(rd.y, 0.025), rd.z)));
+    float edgeFade = smoothstep(0.44 * TERRAIN_SPAN, 0.498 * TERRAIN_SPAN, max(abs(p.x), abs(p.z)));
+    float fog = max(1.0 - exp(-t / 52000.0), edgeFade);
+    oColor = vec4(mix(col, haze, clamp(fog, 0.0, 1.0)), t / 1000.0);
+}
+"""
+
+CLOUD_FRAG = RENDER_COMMON + """
+in vec2 vUV;
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out float oDist;
+
+uniform sampler2D uScene;
+uniform vec3 uSunLow, uSunHigh;
+uniform float uTime, uNight;
+uniform int uTemporal;
+uniform ivec2 uBayerOff;
+uniform vec2 uFullSize;
+
+float stepSize(float t) {
+    float nearBase = mix(26.0, STEP_M, smoothstep(600.0, 2600.0, t));
+    return nearBase * (1.0 + t / 5200.0);
+}
+float rainSigma(vec3 p, float ds) {
+    float qr = sampleHyd(p).z;
+    if (qr < 0.008) return 0.0;
+    float s1 = textureLod(uNoise, vec3(p.x / 520.0, (p.y + 460.0 * uTime) / 4800.0, p.z / 520.0), 0.0).a;
+    float hiW = 0.45 * (1.0 - smoothstep(45.0, 140.0, ds));
+    float streak = s1;
+    if (hiW > 0.01) {
+        float s2 = textureLod(uNoise, vec3(p.x / 210.0, (p.y + 620.0 * uTime) / 2600.0, p.z / 210.0), 0.0).g;
+        streak = mix(s1, s2, hiW);
+    }
+    float onset = smoothstep(0.008, 0.065, qr);
+    return qr * EXT_RAIN * onset * smoothstep(0.20, 0.80, streak);
+}
+float lightOD(vec3 p) {
+    float od = 0.0, ds = 58.0;
+    for (int i = 0; i < LIGHT_STEPS; ++i) {
+        vec2 sg = cloudSigmas(p + uLightDir * (0.5 * ds), i < 3);
+        od += (sg.x + sg.y) * ds;
+        p += uLightDir * ds;
+        ds *= 1.65;
+    }
+    return od;
+}
+vec3 evalGodRays(vec3 ro, vec3 rd, float maxT, float jitter, float mu) {
+    if (uSunDir.y < -0.02 || maxT < 250.0) return vec3(0.0);
+    float lim = min(maxT, 16000.0), ds = lim / 10.0, t = jitter * ds;
+    float phaseMie = hgPhase(mu, 0.72) * 0.45 + 0.04;
+    vec3 shafts = vec3(0.0);
+    for (int i = 0; i < 10; ++i) {
+        vec3 p = ro + rd * t;
+        if (p.y > 0.0 && p.y < uDomain.y * 0.65) {
+            float shOD = 0.0;
+            for (int k = 1; k <= 3; ++k) {
+                vec2 sg = cloudSigmas(p + uLightDir * (float(k) * 520.0), false);
+                shOD += (sg.x + sg.y) * 520.0;
+            }
+            shafts += exp(-shOD * 1.15) * exp(-p.y / 2200.0) * ds;
+        }
+        t += ds;
+    }
+    float sunF = smoothstep(-0.02, 0.16, uSunDir.y) * (1.0 - 0.55 * smoothstep(0.35, 0.75, uSunDir.y));
+    return uSunLow * shafts * (phaseMie * 1.35e-5 * sunF);
+}
+
+void main() {
+    oColor = vec4(0.0);
+    oDist = 0.0;
+
+    ivec2 fullPx = (uTemporal == 1) ? (ivec2(gl_FragCoord.xy) * 2 + uBayerOff) : ivec2(vUV * uFullSize);
+    vec2 rayUV = (uTemporal == 1) ? ((vec2(fullPx) + 0.5) / uFullSize) : vUV;
+
+    vec3 ro = uCamPos, rd = rayFromUV(rayUV);
+    float dy = abs(rd.y) < 1e-4 ? 1e-4 : rd.y;
+    float ta = -ro.y / dy, tb = (uDomain.y - ro.y) / dy;
+    float tMin = max(min(ta, tb), 0.0), tMax = min(max(ta, tb), FAR_M);
+
+    ivec2 sceneCoord = clamp(fullPx, ivec2(0), textureSize(uScene, 0) - 1);
+    float terrDistM = 1000.0 * texelFetch(uScene, sceneCoord, 0).a;
+    tMax = min(tMax, terrDistM);
+    if (tMax <= tMin) return;
+
+    float mu = dot(rd, uLightDir);
+    vec3 zen = skyRadiance(vec3(0.0, 1.0, 0.0));
+    vec3 hor = skyRadiance(normalize(vec3(rd.x, 0.055, rd.z)));
+    vec3 ambTop = 1.32 * zen + 0.45 * hor;
+    vec3 ambBot = 0.28 * zen + 0.18 * hor;
+    vec3 phase = vec3(
+        mix(hgPhase(mu, -0.15), hgPhase(mu, 0.80), 0.54),
+        mix(hgPhase(mu, -0.08), hgPhase(mu, 0.48), 0.52),
+        mix(hgPhase(mu,  0.00), hgPhase(mu, 0.28), 0.50)
+    );
+
+    float jit = ign(vec2(fullPx) + fract(uTime * 13.7) * 17.0);
+    float tStart = tMin + jit * min(stepSize(tMin), max(tMax - tMin, 1.0));
+    float t = tStart, T = 1.0, od = 0.0, wsum = 0.0, dsum = 0.0;
+    vec3 L = vec3(0.0);
+    bool fine = false;
+    int empty = 0;
+
+    for (int i = 0; i < MAX_STEPS; ++i) {
+        if (t >= tMax || T < 0.01) break;
+        float ds = stepSize(t);
+        vec3 p = ro + rd * t;
+        if (!fine) {
+            vec2 sg0 = cloudSigmas(p, false);
+            if (t + ds * COARSE >= tMax || sg0.x + sg0.y > 0.0 || rainSigma(p, ds * COARSE) > 0.0) {
+                fine = true; empty = 0; t = max(t - ds * (COARSE - 1.0), tStart);
+            } else {
+                t += ds * COARSE;
+            }
+            continue;
+        }
+        float fade = 1.0 - smoothstep(0.65 * FAR_M, FAR_M, t);
+        vec2 sg = cloudSigmas(p, true) * fade;
+        float cSig = sg.x + sg.y;
+        float rSig = rainSigma(p, ds) * fade * exp(-cSig * 220.0);
+        float sigma = cSig + rSig;
+        if (sigma > 1e-6) {
+            empty = 0;
+            float hNorm = clamp(p.y / uDomain.y, 0.0, 1.0);
+            vec3 sunCol = mix(uSunLow, uSunHigh, smoothstep(0.12, 0.78, hNorm));
+            float cityFactor = uNight * exp(-dot(p.xz, p.xz) / 2.2e7) * (1.0 - smoothstep(0.05, 0.42, hNorm));
+
+            // Lluvia translúcida fría con rebote urbano nocturno y dispersión ambiental
+            vec3 rainCol = vec3(0.0);
+            if (rSig > 1e-6) {
+                float rOD = (T > 0.05) ? lightOD(p) : od;
+                float rainShade = 0.24 + 0.76 * exp(-rOD * 0.85);
+                float backlit = hgPhase(mu, 0.68) * 0.24;
+                vec3 skyAmb = 0.45 * zen + 0.35 * hor;
+                float skyLum = dot(skyAmb, vec3(0.299, 0.587, 0.114));
+                vec3 coolBase = vec3(0.22, 0.34, 0.50) * mix(vec3(max(skyLum, 0.005)), skyAmb, 0.20);
+                float sunLum = dot(sunCol, vec3(0.299, 0.587, 0.114));
+                vec3 silverRim = vec3(0.42, 0.56, 0.72) * sunLum * backlit * exp(-rOD * 1.0);
+                vec3 rainCityBounce = vec3(0.0055, 0.0046, 0.0042) * cityFactor;
+                vec3 nightAmb = uNightSky * vec3(0.42, 0.52, 0.72) * uNight;
+                rainCol = coolBase * rainShade + silverRim + rainCityBounce + nightAmb;
+            }
+
+            vec3 src = rainCol;
+            if (cSig > 1e-6) {
+                if (T > 0.05) od = lightOD(p);
+                float iceFrac = sg.y / cSig;
+                float ms = phase.x * exp(-od) + 0.50 * phase.y * exp(-0.40 * od) + 0.25 * phase.z * exp(-0.14 * od);
+                float powder = 1.0 - exp(-cSig * 240.0);
+                ms *= mix(1.0, powder, (1.0 - 0.55 * iceFrac) * 0.68 * (1.0 - smoothstep(-0.2, 0.72, mu)));
+                vec3 iceTint = mix(vec3(1.0), vec3(0.95, 0.98, 1.05), iceFrac);
+                vec3 cityBounce = vec3(0.012, 0.0068, 0.0030) * cityFactor;
+                float coreDense = 1.0 - exp(-cSig * 165.0);
+                float ambOcc = mix(1.0, (0.36 + 0.64 * exp(-od * 0.30)) * (1.0 - 0.34 * coreDense), uNight);
+                vec3 nAmbBot = ambBot * mix(1.0, 0.58, uNight);
+                vec3 nAmbTop = ambTop * mix(1.0, 1.15, uNight);
+                float vGrad = smoothstep(0.08, mix(0.48, 0.82, uNight), hNorm);
+                vec3 amb = mix(nAmbBot, nAmbTop, vGrad) * ambOcc + cityBounce * (0.65 + 0.35 * (1.0 - coreDense));
+                vec3 lit = (sunCol * ms + amb) * iceTint;
+                src = mix(rainCol, lit, cSig / sigma);
+            }
+            float tr = exp(-min(sigma * ds, 1.6));
+            float w = T * (1.0 - tr);
+            L += w * src; dsum += w * t; wsum += w; T *= tr;
+        } else if (++empty > 5) {
+            fine = false;
+        }
+        t += ds;
+    }
+
+    float firstDist = (wsum > 0.0) ? (dsum / wsum) : tMax;
+    if (wsum > 0.0) {
+        L = mix(L, hor * (1.0 - T), 1.0 - exp(-max(firstDist - 3500.0, 0.0) / 34000.0));
+        oDist = firstDist / 1000.0;
+    }
+    L += evalGodRays(ro, rd, min(firstDist, terrDistM), jit, mu);
+    oColor = vec4(L, clamp((1.0 - T) / 0.99, 0.0, 1.0));
+}
+"""
+
+TEMPORAL_RESOLVE_FRAG = RENDER_COMMON + """
+in vec2 vUV;
+layout(location = 0) out vec4 oColor;
+layout(location = 1) out float oDist;
+
+uniform sampler2D uQuarterCol, uQuarterDist, uHistCol, uHistDist;
+uniform mat4 uPrevViewProj;
+uniform ivec2 uBayerOff;
+uniform vec2 uFullSize;
+uniform int uHistValid;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    ivec2 qSize = textureSize(uQuarterCol, 0);
+    ivec2 qCoord = clamp(px >> 1, ivec2(0), qSize - 1);
+
+    vec4 freshCol = texelFetch(uQuarterCol, qCoord, 0);
+    float freshDist = texelFetch(uQuarterDist, qCoord, 0).r;
+
+    vec4 cMin = freshCol, cMax = freshCol;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec4 nb = texelFetch(uQuarterCol, clamp(qCoord + ivec2(dx, dy), ivec2(0), qSize - 1), 0);
+            cMin = min(cMin, nb); cMax = max(cMax, nb);
+        }
+
+    bool isUpdated = ((px.x & 1) == uBayerOff.x) && ((px.y & 1) == uBayerOff.y);
+    if (uHistValid == 0) {
+        oColor = texture(uQuarterCol, vUV); oDist = texture(uQuarterDist, vUV).r; return;
+    }
+
+    vec3 rd = rayFromUV((vec2(px) + 0.5) / uFullSize);
+    float dM = (freshDist > 0.05) ? (freshDist * 1000.0) : 14000.0;
+    vec4 prevClip = uPrevViewProj * vec4(uCamPos + rd * dM, 1.0);
+    vec2 prevUV = (prevClip.xy / max(prevClip.w, 1e-4)) * 0.5 + 0.5;
+    bool inBounds = (prevClip.w > 0.0) && all(greaterThanEqual(prevUV, vec2(0.002))) && all(lessThanEqual(prevUV, vec2(0.998)));
+    if (!inBounds) {
+        oColor = isUpdated ? freshCol : texture(uQuarterCol, vUV);
+        oDist = isUpdated ? freshDist : texture(uQuarterDist, vUV).r;
+        return;
+    }
+
+    float hDist = texture(uHistDist, prevUV).r;
+    bool depthOk = (freshDist < 0.05 && hDist < 0.05) || (abs(hDist - freshDist) < 0.18 * max(freshDist, 1.0) + 0.6);
+    if (!depthOk) {
+        oColor = isUpdated ? freshCol : texture(uQuarterCol, vUV);
+        oDist = isUpdated ? freshDist : texture(uQuarterDist, vUV).r;
+        return;
+    }
+
+    vec4 hCol = clamp(texture(uHistCol, prevUV), cMin, cMax);
+    if (isUpdated) {
+        oColor = mix(hCol, freshCol, 0.80); oDist = mix(hDist, freshDist, 0.80);
+    } else {
+        oColor = mix(hCol, texture(uQuarterCol, vUV), 0.16); oDist = mix(hDist, texture(uQuarterDist, vUV).r, 0.16);
+    }
+}
+"""
+
+COMPOSITE_FRAG = """
+in vec2 vUV;
+out vec4 oColor;
+uniform sampler2D uScene, uClouds, uCloudDist, uHudTex;
+uniform float uExposure;
+uniform int uShowHud, uTemporal;
+uniform vec2 uFullSize;
+
+void main() {
+    ivec2 px = ivec2(gl_FragCoord.xy);
+    vec4 scene = texelFetch(uScene, px, 0);
+
+    vec2 stepUV = (uTemporal == 1) ? (0.25 / uFullSize) : (0.5 / vec2(textureSize(uClouds, 0)));
+    vec4 cloud = vec4(0.0);
+    float wSum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 uv = clamp(vUV + stepUV * (vec2(i & 1, i >> 1) * 2.0 - 1.0), vec2(0.001), vec2(0.999));
+        if (scene.a < 70.0 && texture(uCloudDist, uv).r > 1.15 * scene.a + 0.35) continue;
+        cloud += texture(uClouds, uv);
+        wSum += 1.0;
+    }
+    cloud /= max(wSum, 1.0);
+
+    vec3 c = (scene.rgb * (1.0 - cloud.a) + cloud.rgb) * uExposure;
+    c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    c = pow(c, vec3(1.0 / 2.2));
+    float dit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    c += (dit - 0.5) / 255.0;
+
+    if (uShowHud == 1) {
+        vec2 org = vec2(uFullSize.x - float(HUD_W) - 14.0, 14.0);
+        vec2 rel = (gl_FragCoord.xy - org) / vec2(float(HUD_W), float(HUD_H));
+        if (all(greaterThanEqual(rel, vec2(0.0))) && all(lessThanEqual(rel, vec2(1.0)))) {
+            vec4 hud = texture(uHudTex, rel);
+            c = mix(c, hud.rgb, hud.a);
+        }
+    }
+    oColor = vec4(c, 1.0);
+}
+"""
+
+
+# =============================================================================
+# 6. ESTACIÓN OBSERVACIONAL (CIELÓMETRO LIDAR + RADIOSONDEO REAL VS GPU)
+# =============================================================================
+
+class ObservatoryHUD:
+    def __init__(self, ctx: moderngl.Context):
+        self.surf = pygame.Surface((HUD_W, HUD_H), pygame.SRCALPHA)
+        self.font_s = pygame.font.SysFont("consolas,dejavusansmono,monospace", 11)
+        self.font_b = pygame.font.SysFont("consolas,dejavusansmono,monospace", 12, bold=True)
+        self.history: deque[np.ndarray] = deque(maxlen=108)
+        self.tex = ctx.texture((HUD_W, HUD_H), 4)
+        self.tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+        self.cbh_m: float | None = None
+
+    def _attenuated_backscatter(self, qc: np.ndarray, qi: np.ndarray, qr: np.ndarray) -> np.ndarray:
+        beta = qc * 1.35 + qi * 0.65 + qr * 0.70
+        sigma = qc * EXT_LIQ + qi * EXT_ICE + qr * EXT_RAIN
+        att = beta * np.exp(-2.0 * np.minimum(np.cumsum(sigma * DY), 8.0))
+        return np.clip(np.log1p(att * 18.0) / math.log(19.0), 0.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def _cmap_lidar(v: float) -> tuple[int, int, int]:
+        if v < 0.04:
+            return (12, 18, 30)
+        if v < 0.35:
+            t = (v - 0.04) / 0.31
+            return (int(12 + 25 * t), int(35 + 145 * t), int(75 + 145 * t))
+        if v < 0.72:
+            t = (v - 0.35) / 0.37
+            return (int(37 + 210 * t), int(180 + 60 * t), int(220 - 150 * t))
+        t = (v - 0.72) / 0.28
+        return (255, int(240 + 15 * t), int(70 + 185 * t))
+
+    def update(self, probe_2xny: np.ndarray, atmos: AtmosDataset, sim_cov: tuple[float, float],
+               probe_label: str = "CENTRO", refreshing: bool = False) -> None:
+        tc, td, w_ms, qc = probe_2xny[0, :, 0], probe_2xny[0, :, 1], probe_2xny[0, :, 2], probe_2xny[0, :, 3]
+        qi, qr = probe_2xny[1, :, 0], probe_2xny[1, :, 1]
+
+        self.history.append(self._attenuated_backscatter(qc, qi, qr))
+        cloudy = np.where((qc + qi) > 0.06)[0]
+        self.cbh_m = float((cloudy[0] + 0.5) * DY) if len(cloudy) > 0 else None
+
+        s = self.surf
+        s.fill((10, 15, 24, 214))
+        pygame.draw.rect(s, (75, 110, 150, 230), (0, 0, HUD_W, HUD_H), 1)
+
+        tag = "ACTUALIZANDO..." if refreshing else f"{probe_label} | {atmos.source}"
+        hdr = f"OBSERVATORIO CUENCA | {tag}"
+        s.blit(self.font_b.render(hdr[:66], True, (215, 235, 255)), (8, 5))
+        cbh_txt = f"{self.cbh_m:.0f}m" if self.cbh_m is not None else "Desp."
+        sub = (f"CBH:{cbh_txt} LCL:{atmos.lcl_m:.0f}m 0°C:{atmos.freeze_m:.0f}m "
+               f"CAPE:{atmos.cape:.0f} GOES:{atmos.cirrus_alt_m/1000:.1f}km")
+        s.blit(self.font_s.render(sub[:68], True, (150, 210, 230)), (8, 22))
+
+        lx, ly, lw, lh = 34, 43, 216, 204
+        pygame.draw.rect(s, (12, 18, 30, 255), (lx, ly, lw, lh))
+        col_w, row_h = max(1, lw // 108), lh / float(NY)
+        for idx, col_arr in enumerate(self.history):
+            x0 = lx + idx * col_w
+            for j in range(NY):
+                v = float(col_arr[j])
+                if v > 0.04:
+                    y0 = int(ly + lh - (j + 1) * row_h)
+                    pygame.draw.rect(s, self._cmap_lidar(v), (x0, y0, col_w, max(1, int(row_h) + 1)))
+
+        y_frz = int(ly + lh - (atmos.freeze_m / LY) * lh)
+        if ly <= y_frz <= ly + lh:
+            for xx in range(lx, lx + lw, 8):
+                pygame.draw.line(s, (100, 215, 255), (xx, y_frz), (min(xx + 4, lx + lw), y_frz), 1)
+        pygame.draw.rect(s, (90, 125, 160), (lx, ly, lw, lh), 1)
+        s.blit(self.font_s.render(
+            f"Cielómetro [L] | SimB/M {100*sim_cov[0]:.0f}/{100*sim_cov[1]:.0f}%", True, (185, 205, 225)
+        ), (lx, ly + lh + 5))
+        for km in (0, 2, 4, 6):
+            yy = int(ly + lh - (km * 1000.0 / LY) * lh)
+            s.blit(self.font_s.render(f"{km}k", True, (140, 165, 190)), (8, yy - 6))
+
+        rx, ry, rw, rh_px = 266, 43, 208, 204
+        pygame.draw.rect(s, (14, 20, 32, 255), (rx, ry, rw, rh_px))
+        t_min, t_max = -32.0, 24.0
+        tx_fn = lambda tv: int(rx + np.clip((tv - t_min) / (t_max - t_min), 0.0, 1.0) * rw)
+        ty_z = lambda zm: int(ry + rh_px - np.clip(zm / LY, 0.0, 1.0) * rh_px)
+        ty_j = lambda j: int(ry + rh_px - ((j + 0.5) / NY) * rh_px)
+
+        for t_ref, col_g in ((-20, (42, 56, 76)), (0, (70, 145, 195)), (15, (42, 56, 76))):
+            pygame.draw.line(s, col_g, (tx_fn(t_ref), ry), (tx_fn(t_ref), ry + rh_px), 1)
+
+        obs_m = atmos.z_agl <= LY * 1.05
+        if obs_m.sum() >= 2:
+            pygame.draw.lines(s, (120, 55, 55), False, [(tx_fn(float(t)), ty_z(float(z))) for z, t in zip(atmos.z_agl[obs_m], atmos.t_c[obs_m])], 1)
+            pygame.draw.lines(s, (45, 110, 70), False, [(tx_fn(float(t)), ty_z(float(z))) for z, t in zip(atmos.z_agl[obs_m], atmos.td_c[obs_m])], 1)
+
+        for j in range(NY):
+            yy = ty_j(j)
+            ql_px = int(min(qc[j] * 48.0, 48.0))
+            qi_px = int(min(qi[j] * 48.0, 48.0))
+            qr_px = int(min(qr[j] * 55.0, 44.0))
+            if ql_px > 0:
+                pygame.draw.line(s, (70, 150, 245), (rx + 1, yy), (rx + 1 + ql_px, yy), 2)
+            if qi_px > 0:
+                pygame.draw.line(s, (185, 235, 255), (rx + 1 + ql_px, yy), (rx + 1 + ql_px + qi_px, yy), 2)
+            if qr_px > 0:
+                pygame.draw.line(s, (55, 215, 210), (rx + 1, yy + 1), (rx + 1 + qr_px, yy + 1), 1)
+            if abs(w_ms[j]) > 0.12:
+                w_px = int(np.clip(w_ms[j] * 14.0, -24.0, 24.0))
+                w_col = (245, 185, 70) if w_px > 0 else (175, 110, 235)
+                pygame.draw.line(s, w_col, (rx + rw - 26, yy), (rx + rw - 26 + w_px, yy), 2)
+
+        pygame.draw.lines(s, (245, 95, 85), False, [(tx_fn(float(tc[j])), ty_j(j)) for j in range(NY)], 2)
+        pygame.draw.lines(s, (85, 225, 130), False, [(tx_fn(float(td[j])), ty_j(j)) for j in range(NY)], 2)
+        pygame.draw.rect(s, (90, 125, 160), (rx, ry, rw, rh_px), 1)
+        s.blit(self.font_s.render("Sondeo GPU vs Obs: T/Td/q/w", True, (185, 205, 225)), (rx, ry + rh_px + 5))
+
+        self.tex.write(pygame.image.tobytes(s, "RGBA", True))
+
+
+# =============================================================================
+# 7. MOTOR GPU (COMPUTE + MULTIGRID + MALLA DEM + ASIMILACIÓN GOES-19)
+# =============================================================================
+
+def set_uniforms(prog, values: dict) -> None:
+    for name, val in values.items():
+        u = prog.get(name, None)
+        if u is None:
+            continue
+        if isinstance(val, np.ndarray):
+            if val.size in (9, 16):
+                u.write(np.ascontiguousarray(val, dtype="f4").tobytes())
+                continue
+            val = tuple(float(v) for v in val)
+        u.value = val
+
+
+class GPUCloudObservatory:
+    def __init__(self, ctx: moderngl.Context, terrain_rgba: np.ndarray, biomes_rgba: np.ndarray,
+                 valley_asl: float, max_h: float, atmos: AtmosDataset):
+        self.ctx = ctx
+        self.valley_asl = valley_asl
+        self.terrain_h = terrain_rgba[..., 0].copy()
+        self.max_terrain_h = max_h
+
+        self.t_terrain = ctx.texture((TERRAIN_N, TERRAIN_N), 4, terrain_rgba.tobytes(), dtype="f4")
+        self.t_biomes = ctx.texture((TERRAIN_N, TERRAIN_N), 4, biomes_rgba.tobytes(), dtype="f2")
+        self.t_goes = ctx.texture((TERRAIN_N, TERRAIN_N), 4, dtype="f2")
+        reg_n = atmos.goes_reg_rg.shape[0]
+        self.t_goes_reg = ctx.texture((reg_n, reg_n), 2, dtype="f2")
+        for t in (self.t_terrain, self.t_biomes, self.t_goes, self.t_goes_reg):
+            t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            t.repeat_x = t.repeat_y = False
+
+        self.t_pattern = ctx.texture((PATTERN_N, PATTERN_N), 4, build_cloud_patterns_rgba().tobytes(), dtype="f4")
+        self.t_pattern.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self.t_pattern.repeat_x = self.t_pattern.repeat_y = True
+
+        noise_rgba = bake_noise_3d(NOISE_N)
+        self.cirrus_samples = noise_rgba[..., 2].ravel() / 255.0
+        self.t_noise = ctx.texture3d((NOISE_N, NOISE_N, NOISE_N), 4, noise_rgba.tobytes())
+        self.t_noise.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self.t_noise.repeat_x = self.t_noise.repeat_y = self.t_noise.repeat_z = True
+
+        self.t_env = ctx.texture((NY, 2), 4, dtype="f4")
+        self.t_probe = ctx.texture((NY, 2), 4, dtype="f4")
+        self.t_cover = ctx.texture((16, 16), 4, dtype="f4")
+        for t in (self.t_env, self.t_probe, self.t_cover):
+            t.filter = (moderngl.NEAREST, moderngl.NEAREST)
+
+        def vol3d(dim, comp: int, dtype: str = "f4"):
+            t = ctx.texture3d(dim, comp, dtype=dtype)
+            t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            t.repeat_x = t.repeat_y = t.repeat_z = False
+            return t
+
+        fine, coarse = (NX, NY, NZ), (CNX, CNY, CNZ)
+        self.vel = [vol3d(fine, 4), vol3d(fine, 4)]
+        self.vel_star = vol3d(fine, 4)
+        self.thermo = [vol3d(fine, 4), vol3d(fine, 4)]
+        self.thermo_star = vol3d(fine, 4)
+        self.precip = [vol3d(fine, 1), vol3d(fine, 1)]
+        self.vort = vol3d(fine, 4)
+        self.rhs = vol3d(fine, 1)
+        self.pres = vol3d(fine, 1)
+        self.c_rhs = vol3d(coarse, 1)
+        self.c_err = vol3d(coarse, 1)
+        self.cloud_snap = [vol3d(fine, 4, "f2"), vol3d(fine, 4, "f2")]
+        self.vi = self.ti = self.ri = self.ci = 0
+
+        self.cs_init = ctx.compute_shader(prep_glsl(CS_INIT))
+        self.cs_adv_fwd = ctx.compute_shader(prep_glsl(CS_ADVECT_FWD))
+        self.cs_adv_mc = ctx.compute_shader(prep_glsl(CS_ADVECT_MACCORMACK))
+        self.cs_forces = ctx.compute_shader(prep_glsl(CS_THERMO_FORCES))
+        self.cs_vort = ctx.compute_shader(prep_glsl(CS_VORTICITY))
+        self.cs_vort_div = ctx.compute_shader(prep_glsl(CS_VORT_DIV))
+        self.cs_rbgs = ctx.compute_shader(prep_glsl(CS_RBGS))
+        self.cs_mg_res = ctx.compute_shader(prep_glsl(CS_MG_RESTRICT))
+        self.cs_mg_pro = ctx.compute_shader(prep_glsl(CS_MG_PROLONG))
+        self.cs_proj = ctx.compute_shader(prep_glsl(CS_PROJECT_PACK))
+        self.cs_probe = ctx.compute_shader(prep_glsl(CS_COLUMN_PROBE))
+        self.cs_cover = ctx.compute_shader(prep_glsl(CS_COVER))
+
+        self.p_lut, self.v_lut = self._fs_prog(LUT_FRAG)
+        self.p_sky, self.v_sky = self._fs_prog(SKY_BG_FRAG)
+        self.p_cloud, self.v_cloud = self._fs_prog(CLOUD_FRAG)
+        self.p_res, self.v_res = self._fs_prog(TEMPORAL_RESOLVE_FRAG)
+        self.p_comp, self.v_comp = self._fs_prog(COMPOSITE_FRAG)
+
+        verts, tris = build_terrain_mesh(TERRAIN_MESH_N)
+        self.p_terr = ctx.program(vertex_shader=prep_glsl(TERRAIN_VERT), fragment_shader=prep_glsl(TERRAIN_FRAG))
+        self.vbo_terr = ctx.buffer(verts.tobytes())
+        self.ibo_terr = ctx.buffer(tris.tobytes())
+        self.vao_terr = ctx.vertex_array(self.p_terr, [(self.vbo_terr, "2f", "in_xz")], self.ibo_terr)
+
+        self.t_lut = [ctx.texture((192, 108), 4, dtype="f2") for _ in range(2)]
+        for t in self.t_lut:
+            t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            t.repeat_x = t.repeat_y = False
+        self.f_lut = ctx.framebuffer(color_attachments=self.t_lut)
+        self.lut_key = None
+
+        self.fb_key = None
+        self.fb_objs: list = []
+        self.hi = 0
+        self.hist_valid = False
+        self.frame_idx = 0
+
+        self.shift_low = np.zeros(2, dtype=np.float64)
+        self.shift_mid = np.zeros(2, dtype=np.float64)
+        self.phase = 0.0
+        self.step_count = 0
+        self.bias = [0.0, 0.0]
+        self.sim_cover = (atmos.low, atmos.mid)
+        self.upper_wind_dir = (1.0, 0.0)
+        self.use_goes = True
+        self.atmos = atmos
+        self.set_atmos(atmos, reinit=True)
+
+    def _fs_prog(self, frag: str):
+        prog = self.ctx.program(vertex_shader=prep_glsl(FULLSCREEN_VERT), fragment_shader=prep_glsl(frag))
+        return prog, self.ctx.vertex_array(prog, [])
+
+    def terrain_height_at(self, x_m: float, z_m: float) -> float:
+        u = np.clip(x_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (TERRAIN_N - 1)
+        v = np.clip(z_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (TERRAIN_N - 1)
+        return float(self.terrain_h[int(v), int(u)])
+
+    def set_atmos(self, a: AtmosDataset, reinit: bool = False) -> None:
+        self.atmos = a
+        y = (np.arange(NY, dtype=np.float64) + 0.5) * DY
+
+        T0 = np.interp(y, a.z_agl, a.t_c + 273.15)
+        p0 = np.exp(np.interp(y, a.z_agl, np.log(a.p_hpa)))
+        exner = np.power(p0 / 1000.0, RD / CP)
+        th0 = T0 / exner
+        qvs0 = qsat_water_np(T0, p0)
+        rh_env = np.clip(np.interp(y, a.z_agl, a.rh_pct) / 100.0, 0.10, 0.93)
+
+        self.U_prof = np.interp(y, a.z_agl, a.u_east)
+        self.W_prof = np.interp(y, a.z_agl, a.w_south)
+        u_hi, w_hi = float(a.u_east[-1]), float(a.w_south[-1])
+        spd_hi = math.hypot(u_hi, w_hi)
+        self.upper_wind_dir = (u_hi / spd_hi, w_hi / spd_hi) if spd_hi > 0.1 else (1.0, 0.0)
+
+        k_top = min(8, NY - 1)
+        dth_dz = max(float(th0[k_top] - th0[0]) / (k_top * DY), 1e-4)
+        n_bv = math.sqrt(G_ACCEL * dth_dz / float(th0[min(4, NY - 1)]))
+        spd_1km = math.hypot(float(np.interp(1000.0, y, self.U_prof)), float(np.interp(1000.0, y, self.W_prof)))
+        h_ref = max(self.max_terrain_h, 500.0)
+        self.lift = float(np.clip(spd_1km / max(n_bv * h_ref, 1e-3), 0.22, 1.0))
+        wind_weight = 0.15 + 0.85 * smoothstep_np(0.0, h_ref + 300.0, y)
+        self.cape_norm = float(np.clip(a.cape / 1500.0, 0.0, 1.2))
+
+        base_low = float(np.clip(a.lcl_m, 750.0, 1950.0))
+        thick_low = 520.0 + 580.0 * a.low
+        base_mid = 3350.0
+        thick_mid = 580.0 + 300.0 * a.mid
+
+        self.low_layer = (base_low, thick_low, a.low, inv_normal_cdf(1.0 - a.low) if a.low > 0.01 else 4.0)
+        self.mid_layer = (base_mid, thick_mid, a.mid, inv_normal_cdf(1.0 - a.mid) if a.mid > 0.01 else 4.0)
+        self.cirrus_thr = float(np.quantile(self.cirrus_samples, 1.0 - min(max(a.high, 0.0), 1.0)))
+        self.bias = [0.0, 0.0]
+
+        env = np.zeros((2, NY, 4), dtype=np.float32)
+        env[0, :, 0], env[0, :, 1], env[0, :, 2], env[0, :, 3] = p0, exner, th0, qvs0
+        env[1, :, 0], env[1, :, 1], env[1, :, 2], env[1, :, 3] = self.U_prof, self.W_prof, np.minimum(rh_env, 0.81), wind_weight
+        self.t_env.write(env.tobytes())
+        self.t_goes.write(a.goes_local_rgba.tobytes())
+        self.t_goes_reg.write(a.goes_reg_rg.tobytes())
+
+        if reinit:
+            self._init_fields_gpu()
+
+    def _run_fine(self, cs) -> None:
+        cs.run(NX // WG_X, NY // WG_Y, NZ // WG_Z)
+        self.ctx.memory_barrier()
+
+    def _run_coarse(self, cs) -> None:
+        cs.run(CNX // WG_X, CNY // WG_Y, CNZ // WG_Z)
+        self.ctx.memory_barrier()
+
+    def _init_fields_gpu(self) -> None:
+        self.t_env.use(0); self.t_terrain.use(1); self.t_pattern.use(2); self.t_goes.use(3)
+        set_uniforms(self.cs_init, {
+            "uEnvTex": 0, "uTerrainTex": 1, "uPatternTex": 2, "uGoesTex": 3,
+            "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uCapeNorm": self.cape_norm,
+        })
+        self.vel[self.vi].bind_to_image(0, read=False, write=True)
+        self.thermo[self.ti].bind_to_image(1, read=False, write=True)
+        self.precip[self.ri].bind_to_image(2, read=False, write=True)
+        self.pres.bind_to_image(3, read=False, write=True)
+        self._run_fine(self.cs_init)
+        for _ in range(2):
+            self._project_and_pack()
+
+    def _rbgs_pass(self, pres_tex, rhs_tex, grid_dim, cell_dim, iters: int, coarse: bool) -> None:
+        rhs_tex.use(0); self.t_terrain.use(1)
+        pres_tex.bind_to_image(0, read=True, write=True)
+        set_uniforms(self.cs_rbgs, {"uRhsIn": 0, "uTerrainTex": 1, "uGridDim": grid_dim, "uCellDim": cell_dim})
+        runner = self._run_coarse if coarse else self._run_fine
+        for _ in range(iters):
+            set_uniforms(self.cs_rbgs, {"uParity": 0}); runner(self.cs_rbgs)
+            set_uniforms(self.cs_rbgs, {"uParity": 1}); runner(self.cs_rbgs)
+
+    def _project_and_pack(self) -> None:
+        vn, cn = 1 - self.vi, 1 - self.ci
+        self.vel[self.vi].use(0); self.pres.use(1); self.thermo[self.ti].use(2)
+        self.precip[self.ri].use(3); self.t_terrain.use(4)
+        set_uniforms(self.cs_proj, {"uVelIn": 0, "uPresIn": 1, "uThermoIn": 2, "uPrecipIn": 3, "uTerrainTex": 4})
+        self.vel[vn].bind_to_image(0, read=False, write=True)
+        self.cloud_snap[cn].bind_to_image(1, read=False, write=True)
+        self._run_fine(self.cs_proj)
+        self.vi, self.ci = vn, cn
+
+    def update_cover_feedback(self) -> None:
+        self.thermo[self.ti].use(0)
+        set_uniforms(self.cs_cover, {"uThermoIn": 0})
+        self.t_cover.bind_to_image(0, read=False, write=True)
+        self.cs_cover.run(1, 1, 1)
+        self.ctx.memory_barrier()
+        arr = np.frombuffer(self.t_cover.read(), dtype=np.float32).reshape(16, 16, 4)
+        low_now, mid_now = float(arr[..., 0].mean()), float(arr[..., 1].mean())
+        self.sim_cover = (low_now, mid_now)
+        self.bias[0] = float(np.clip(self.bias[0] + 0.028 * (self.atmos.low - low_now), -0.08, 0.24))
+        self.bias[1] = float(np.clip(self.bias[1] + 0.028 * (self.atmos.mid - mid_now), -0.08, 0.24))
+
+    def step_physics(self, sun_up: float) -> float:
+        t0 = time.perf_counter()
+
+        rn = 1 - self.ri
+        self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2); self.t_terrain.use(3)
+        set_uniforms(self.cs_adv_fwd, {"uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uTerrainTex": 3})
+        self.vel_star.bind_to_image(0, read=False, write=True)
+        self.thermo_star.bind_to_image(1, read=False, write=True)
+        self.precip[rn].bind_to_image(2, read=False, write=True)
+        self._run_fine(self.cs_adv_fwd)
+        self.ri = rn
+
+        vn, tn = 1 - self.vi, 1 - self.ti
+        self.vel[self.vi].use(0); self.vel_star.use(1); self.thermo[self.ti].use(2)
+        self.thermo_star.use(3); self.t_terrain.use(4)
+        set_uniforms(self.cs_adv_mc, {
+            "uVelOrig": 0, "uVelStar": 1, "uThermoOrig": 2, "uThermoStar": 3, "uTerrainTex": 4,
+        })
+        self.vel[vn].bind_to_image(0, read=False, write=True)
+        self.thermo[tn].bind_to_image(1, read=False, write=True)
+        self._run_fine(self.cs_adv_mc)
+        self.vi, self.ti = vn, tn
+
+        vn, tn, rn = 1 - self.vi, 1 - self.ti, 1 - self.ri
+        self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2)
+        self.t_env.use(3); self.t_terrain.use(4); self.t_pattern.use(5); self.t_goes.use(6)
+        p_boost = min(self.atmos.precip_mm * 1.4, 1.0) if self.atmos.precip_mm > 0.02 else 0.0
+        set_uniforms(self.cs_forces, {
+            "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uEnvTex": 3, "uTerrainTex": 4,
+            "uPatternTex": 5, "uGoesTex": 6,
+            "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer,
+            "uShiftLow": tuple(self.shift_low), "uShiftMid": tuple(self.shift_mid),
+            "uBias": (self.bias[0], self.bias[1]), "uPhase": self.phase,
+            "uSunUp": float(sun_up), "uPrecipBoost": float(p_boost),
+            "uLift": float(self.lift), "uCapeNorm": float(self.cape_norm),
+            "uUseGoes": 1 if self.use_goes else 0,
+        })
+        self.vel[vn].bind_to_image(0, read=False, write=True)
+        self.thermo[tn].bind_to_image(1, read=False, write=True)
+        self.precip[rn].bind_to_image(2, read=False, write=True)
+        self._run_fine(self.cs_forces)
+        self.vi, self.ti, self.ri = vn, tn, rn
+
+        self.vel[self.vi].use(0)
+        set_uniforms(self.cs_vort, {"uVelIn": 0})
+        self.vort.bind_to_image(0, read=False, write=True)
+        self._run_fine(self.cs_vort)
+
+        vn = 1 - self.vi
+        self.vel[self.vi].use(0); self.vort.use(1); self.t_terrain.use(2)
+        set_uniforms(self.cs_vort_div, {"uVelIn": 0, "uVortIn": 1, "uTerrainTex": 2})
+        self.vel[vn].bind_to_image(0, read=False, write=True)
+        self.rhs.bind_to_image(1, read=False, write=True)
+        self._run_fine(self.cs_vort_div)
+        self.vi = vn
+
+        fine_d, fine_c = (NX, NY, NZ), (DX, DY, DZ)
+        coarse_d, coarse_c = (CNX, CNY, CNZ), (DX * 2.0, DY * 2.0, DZ * 2.0)
+        self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_PRE_SMOOTH, coarse=False)
+
+        self.pres.use(0); self.rhs.use(1); self.t_terrain.use(2)
+        set_uniforms(self.cs_mg_res, {"uPresFine": 0, "uRhsFine": 1, "uTerrainTex": 2})
+        self.c_rhs.bind_to_image(0, read=False, write=True)
+        self.c_err.bind_to_image(1, read=False, write=True)
+        self._run_coarse(self.cs_mg_res)
+
+        self._rbgs_pass(self.c_err, self.c_rhs, coarse_d, coarse_c, MG_COARSE_SMOOTH, coarse=True)
+
+        self.c_err.use(0); self.t_terrain.use(1)
+        set_uniforms(self.cs_mg_pro, {"uCoarseErr": 0, "uTerrainTex": 1})
+        self.pres.bind_to_image(0, read=True, write=True)
+        self._run_fine(self.cs_mg_pro)
+
+        self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_POST_SMOOTH, coarse=False)
+        self._project_and_pack()
+
+        jl = min(int((self.low_layer[0] + 0.5 * self.low_layer[1]) / DY), NY - 1)
+        jm = min(int((self.mid_layer[0] + 0.5 * self.mid_layer[1]) / DY), NY - 1)
+        self.shift_low = (self.shift_low + np.array((self.U_prof[jl] / LX, self.W_prof[jl] / LZ)) * DT_SIM) % 1.0
+        self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * DT_SIM) % 1.0
+        self.phase = (self.phase + DT_SIM / 2200.0) % (2.0 * math.pi)
+        self.step_count += 1
+        if self.step_count % 6 == 0:
+            self.update_cover_feedback()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def read_column_probe(self, world_xz: tuple[float, float] | None = None) -> np.ndarray:
+        if world_xz is None:
+            cx, cz = NX // 2, NZ // 2
+        else:
+            cx = int(np.clip((world_xz[0] / LX + 0.5) * NX, 1, NX - 2))
+            cz = int(np.clip((world_xz[1] / LZ + 0.5) * NZ, 1, NZ - 2))
+        self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2); self.t_env.use(3)
+        set_uniforms(self.cs_probe, {
+            "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uEnvTex": 3, "uProbeXZ": (cx, cz),
+        })
+        self.t_probe.bind_to_image(0, read=False, write=True)
+        self.cs_probe.run(1, 1, 1)
+        self.ctx.memory_barrier()
+        return np.frombuffer(self.t_probe.read(), dtype=np.float32).reshape(2, NY, 4)
+
+    def ensure_fbos(self, size: tuple[int, int], scale: float, temporal: bool) -> None:
+        key = (size, round(scale, 2), temporal)
+        if key == self.fb_key:
+            return
+        for obj in self.fb_objs:
+            obj.release()
+        self.fb_key = key
+        w, h = max(size[0], 16), max(size[1], 16)
+        cw = (w + 1) // 2 if temporal else max(int(w * scale), 16)
+        ch = (h + 1) // 2 if temporal else max(int(h * scale), 16)
+
+        self.t_scene = self.ctx.texture((w, h), 4, dtype="f2")
+        self.r_depth = self.ctx.depth_renderbuffer((w, h))
+        self.f_scene = self.ctx.framebuffer(color_attachments=[self.t_scene], depth_attachment=self.r_depth)
+
+        self.t_cloud_raw = self.ctx.texture((cw, ch), 4, dtype="f2")
+        self.t_dist_raw = self.ctx.texture((cw, ch), 1, dtype="f2")
+        self.f_cloud = self.ctx.framebuffer(color_attachments=[self.t_cloud_raw, self.t_dist_raw])
+
+        self.t_hist_col = [self.ctx.texture((w, h), 4, dtype="f2"), self.ctx.texture((w, h), 4, dtype="f2")]
+        self.t_hist_dist = [self.ctx.texture((w, h), 1, dtype="f2"), self.ctx.texture((w, h), 1, dtype="f2")]
+        self.f_hist = [
+            self.ctx.framebuffer(color_attachments=[self.t_hist_col[0], self.t_hist_dist[0]]),
+            self.ctx.framebuffer(color_attachments=[self.t_hist_col[1], self.t_hist_dist[1]]),
+        ]
+        for t in (self.t_scene, self.t_cloud_raw, self.t_dist_raw, *self.t_hist_col, *self.t_hist_dist):
+            t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            t.repeat_x = t.repeat_y = False
+
+        self.fb_objs = [
+            self.f_scene, self.f_cloud, *self.f_hist, self.r_depth,
+            self.t_scene, self.t_cloud_raw, self.t_dist_raw, *self.t_hist_col, *self.t_hist_dist,
+        ]
+        self.hist_valid = False
+
+    def render(self, size: tuple[int, int], scale: float, temporal: bool, uniforms: dict,
+               view_proj: np.ndarray, prev_vp: np.ndarray, sun_y: float, alt_asl: float,
+               hud_tex, show_hud: bool) -> None:
+        self.ensure_fbos(size, scale, temporal)
+
+        lkey = (round(sun_y, 3), round(alt_asl / 120.0))
+        if lkey != self.lut_key:
+            self.lut_key = lkey
+            self.f_lut.use()
+            self.ctx.viewport = (0, 0, 192, 108)
+            set_uniforms(self.p_lut, {"uSunY": float(sun_y), "uAltitude": float(alt_asl)})
+            self.v_lut.render(vertices=3)
+
+        self.cloud_snap[1 - self.ci].use(0)
+        self.cloud_snap[self.ci].use(1)
+        self.t_noise.use(2); self.t_lut[0].use(3); self.t_lut[1].use(4); self.t_terrain.use(5)
+        common = {"uCloudPrev": 0, "uCloudCurr": 1, "uNoise": 2, "uLutR": 3, "uLutM": 4, "uTerrain": 5}
+
+        self.f_scene.use()
+        self.ctx.viewport = (0, 0, size[0], size[1])
+        self.ctx.clear(depth=1.0)
+        self.ctx.disable(moderngl.DEPTH_TEST)
+        self.t_goes_reg.use(6)
+        set_uniforms(self.p_sky, {
+            **common, **uniforms, "uGoesReg": 6,
+            "uCirrusAlt": float(self.atmos.cirrus_alt_m),
+            "uUpperWindDir": self.upper_wind_dir,
+            "uUseGoes": 1 if self.use_goes else 0,
+        })
+        self.v_sky.render(vertices=3)
+
+        self.ctx.enable(moderngl.DEPTH_TEST)
+        self.ctx.depth_func = "<"
+        self.t_biomes.use(6)
+        set_uniforms(self.p_terr, {**common, **uniforms, "uBiomes": 6, "uViewProj": view_proj.T})
+        self.vao_terr.render(moderngl.TRIANGLES)
+        self.ctx.disable(moderngl.DEPTH_TEST)
+
+        bayer = ((0, 0), (1, 1), (1, 0), (0, 1))[self.frame_idx & 3]
+        self.f_cloud.use()
+        self.ctx.viewport = (0, 0, self.f_cloud.width, self.f_cloud.height)
+        self.t_scene.use(6)
+        set_uniforms(self.p_cloud, {
+            **common, **uniforms, "uScene": 6,
+            "uTemporal": 1 if temporal else 0, "uBayerOff": bayer,
+            "uFullSize": (float(size[0]), float(size[1])),
+        })
+        self.v_cloud.render(vertices=3)
+
+        if temporal:
+            hn = 1 - self.hi
+            self.f_hist[hn].use()
+            self.ctx.viewport = (0, 0, size[0], size[1])
+            self.t_cloud_raw.use(6); self.t_dist_raw.use(7)
+            self.t_hist_col[self.hi].use(8); self.t_hist_dist[self.hi].use(9)
+            set_uniforms(self.p_res, {
+                **common, **uniforms,
+                "uQuarterCol": 6, "uQuarterDist": 7, "uHistCol": 8, "uHistDist": 9,
+                "uPrevViewProj": prev_vp.T, "uBayerOff": bayer,
+                "uFullSize": (float(size[0]), float(size[1])),
+                "uHistValid": 1 if self.hist_valid else 0,
+            })
+            self.v_res.render(vertices=3)
+            self.hi = hn
+            self.hist_valid = True
+            cloud_col_tex, cloud_dist_tex = self.t_hist_col[self.hi], self.t_hist_dist[self.hi]
+        else:
+            cloud_col_tex, cloud_dist_tex = self.t_cloud_raw, self.t_dist_raw
+
+        self.ctx.screen.use()
+        self.ctx.viewport = (0, 0, size[0], size[1])
+        self.t_scene.use(6); cloud_col_tex.use(7); cloud_dist_tex.use(8); hud_tex.use(9)
+        set_uniforms(self.p_comp, {
+            "uScene": 6, "uClouds": 7, "uCloudDist": 8, "uHudTex": 9,
+            "uExposure": uniforms["uExposure"], "uShowHud": 1 if show_hud else 0,
+            "uTemporal": 1 if temporal else 0, "uFullSize": (float(size[0]), float(size[1])),
+        })
+        self.v_comp.render(vertices=3)
+        self.frame_idx += 1
+
+
+# =============================================================================
+# 8. CÁMARA (MIRADOR DE TURI -> CUENCA + CAJAS) Y BUCLE PRINCIPAL
+# =============================================================================
+
+class Camera:
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.pos = np.array((400.0, 420.0, 3200.0), dtype=np.float64)
+        self.yaw, self.pitch = 328.0, 7.5
+
+    def basis(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        y, p = math.radians(self.yaw), math.radians(self.pitch)
+        fwd = np.array((math.sin(y) * math.cos(p), math.sin(p), -math.cos(y) * math.cos(p)))
+        right = np.array((math.cos(y), 0.0, math.sin(y)))
+        return right, np.cross(right, fwd), fwd
+
+    def view_proj(self, aspect: float) -> np.ndarray:
+        right, up, fwd = self.basis()
+        V = np.eye(4, dtype=np.float64)
+        V[0, :3], V[0, 3] = right, -np.dot(right, self.pos)
+        V[1, :3], V[1, 3] = up, -np.dot(up, self.pos)
+        V[2, :3], V[2, 3] = -fwd, np.dot(fwd, self.pos)
+
+        f = 1.0 / math.tan(math.radians(FOV_Y) * 0.5)
+        P = np.zeros((4, 4), dtype=np.float64)
+        P[0, 0], P[1, 1] = f / max(aspect, 1e-4), f
+        P[2, 2] = (Z_FAR + Z_NEAR) / (Z_NEAR - Z_FAR)
+        P[2, 3] = (2.0 * Z_FAR * Z_NEAR) / (Z_NEAR - Z_FAR)
+        P[3, 2] = -1.0
+        return P @ V
+
+    def look(self, dx: float, dy: float) -> None:
+        self.yaw = (self.yaw + 0.16 * dx) % 360.0
+        self.pitch = min(max(self.pitch - 0.16 * dy, -88.0), 88.0)
+
+    def move(self, keys, dt: float, engine: GPUCloudObservatory) -> None:
+        right, _, fwd = self.basis()
+        fast = 4.0 if (keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]) else 1.0
+        step = (
+            fwd * (keys[pygame.K_w] - keys[pygame.K_s])
+            + right * (keys[pygame.K_d] - keys[pygame.K_a])
+            + np.array((0.0, 1.0, 0.0)) * (keys[pygame.K_r] - keys[pygame.K_f])
+        )
+        self.pos += 650.0 * fast * dt * step
+        lim = 0.47 * TERRAIN_SPAN
+        self.pos[0] = min(max(self.pos[0], -lim), lim)
+        self.pos[2] = min(max(self.pos[2], -lim), lim)
+        floor_h = engine.terrain_height_at(self.pos[0], self.pos[2]) + 35.0
+        self.pos[1] = min(max(self.pos[1], floor_h), 14_500.0)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Observatorio Atmosférico 3D GPU conectado a datos reales de Cuenca")
+    ap.add_argument("--refresh", action="store_true", help="Actualizar GOES-19 + Open-Meteo antes de abrir")
+    ap.add_argument("--hora", type=float, help="Hora local inicial (0..24), ej. 17.3")
+    args = ap.parse_args()
+
+    ensure_npz_exist(refresh=args.refresh)
+    terrain_rgba, biomes_rgba, valley_asl, max_h = load_static_gis()
+    live_atmos = load_live_atmos(valley_asl)
+
+    print(f"[GIS] Copernicus 30m + ESA 10m (40 km) | Valle: {valley_asl:.0f} m ASL | Cima máx: +{max_h:.0f} m")
+    print(f"[Obs {live_atmos.stamp}] {describe_atmos(live_atmos)}")
+    print(f"[GOES-19] {live_atmos.goes_file}")
+
+    now = datetime.now(TZ_EC)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    hour_offset = 0.0 if args.hora is None else (midnight + timedelta(hours=args.hora) - now).total_seconds() / 3600.0
+
+    pygame.init()
+    for attr, val in (
+        (pygame.GL_CONTEXT_MAJOR_VERSION, 4),
+        (pygame.GL_CONTEXT_MINOR_VERSION, 3),
+        (pygame.GL_CONTEXT_PROFILE_MASK, pygame.GL_CONTEXT_PROFILE_CORE),
+    ):
+        pygame.display.gl_set_attribute(attr, val)
+    pygame.display.set_mode(WIN_SIZE, pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE)
+    ctx = moderngl.create_context(require=430)
+    print(f"[GPU] {ctx.info.get('GL_RENDERER', 'OpenGL')} | OpenGL {ctx.info.get('GL_VERSION', '')}")
+
+    engine = GPUCloudObservatory(ctx, terrain_rgba, biomes_rgba, valley_asl, max_h, live_atmos)
+    hud = ObservatoryHUD(ctx)
+
+    init_sun_y = float(sun_direction(now + timedelta(hours=hour_offset))[1])
+    t0 = time.perf_counter()
+    for _ in range(WARMUP_STEPS):
+        engine.step_physics(init_sun_y)
+    engine.update_cover_feedback()
+    ctx.finish()
+    print(f"[Física GPU] {WARMUP_STEPS} pasos ({NX}×{NY}×{NZ}, Fr={engine.lift:.2f}) en {(time.perf_counter()-t0)*1000:.0f} ms")
+    hud.update(engine.read_column_probe(), engine.atmos, engine.sim_cover, "CENTRO")
+
+    print(
+        "\nControles:\n"
+        "  W A S D + R/F     : Volar (Shift = x4, arrastrar clic izq. o C = mirar)\n"
+        "  Q / E / T         : Hora solar atrás / adelante / hora real\n"
+        "  1 / 2 / 3 / 4     : Render 0.5x / 0.75x / 1.0x / Temporal Bayer 2x2 (Nativo)\n"
+        "  I / L / M / Esp   : HUD / Sonda (Centro vs Cámara) / Microdetalle / Pausar física\n"
+        "  U                 : Actualizar GOES-19 + Open-Meteo en segundo plano\n"
+        "  G / H / V / B     : Menos nubes / Más nubes / Lluvia / Restaurar observación\n"
+        "  O / P / ESC       : Mirador de Turi / Captura PNG / Soltar ratón o salir\n"
+    )
+
+    camera = Camera()
+    camera.pos[1] = max(camera.pos[1], engine.terrain_height_at(camera.pos[0], camera.pos[2]) + 140.0)
+    prev_vp = camera.view_proj(WIN_SIZE[0] / WIN_SIZE[1])
+
+    clock = pygame.time.Clock()
+    temporal, scale, detail, show_hud = True, 0.75, True, True
+    probe_follow_cam = False
+    paused = mouse_locked = dragging = False
+    running, capture_path = True, None
+
+    refresh_state = {"busy": False, "ready": None}
+
+    def trigger_refresh():
+        if refresh_state["busy"] or not os.path.exists(PIPELINE_SCRIPT):
+            return
+        refresh_state["busy"] = True
+        def _worker():
+            try:
+                subprocess.run([sys.executable, PIPELINE_SCRIPT], check=True)
+                refresh_state["ready"] = load_live_atmos(valley_asl)
+                print("[Datos] GOES-19 + Open-Meteo actualizados en vivo.")
+            except Exception as exc:
+                print(f"[Datos] Error al actualizar ({exc}).")
+            finally:
+                refresh_state["busy"] = False
+        threading.Thread(target=_worker, daemon=True).start()
+
+    phys_interval = 1.0 / PHYS_HZ
+    phys_accum, phys_ms_ema, hud_timer, title_timer = 0.0, 2.0, 0.0, 0.0
+    drift, cirrus_drift = np.zeros(3), np.zeros(2)
+    started = time.perf_counter()
+    env_key = None
+    env = compute_environment(now + timedelta(hours=hour_offset), valley_asl, engine.atmos.cirrus_alt_m)
+
+    while running:
+        dt = min(clock.tick(144) / 1000.0, 0.1)
+
+        if refresh_state["ready"] is not None:
+            live_atmos = refresh_state["ready"]
+            refresh_state["ready"] = None
+            engine.use_goes = True
+            engine.set_atmos(live_atmos, reinit=False)
+
+        for ev in pygame.event.get():
+            if ev.type == pygame.QUIT:
+                running = False
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1:
+                dragging = True; pygame.mouse.get_rel()
+            elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1:
+                dragging = False
+            elif ev.type == pygame.KEYDOWN:
+                k = ev.key
+                if k == pygame.K_ESCAPE:
+                    if mouse_locked:
+                        mouse_locked = False; pygame.event.set_grab(False); pygame.mouse.set_visible(True)
+                    else:
+                        running = False
+                elif k == pygame.K_c:
+                    mouse_locked = not mouse_locked
+                    pygame.event.set_grab(mouse_locked); pygame.mouse.set_visible(not mouse_locked); pygame.mouse.get_rel()
+                elif k == pygame.K_SPACE:
+                    paused = not paused
+                elif k == pygame.K_i:
+                    show_hud = not show_hud
+                elif k == pygame.K_l:
+                    probe_follow_cam = not probe_follow_cam
+                    hud.history.clear()
+                elif k == pygame.K_m:
+                    detail = not detail
+                elif k == pygame.K_u:
+                    trigger_refresh()
+                elif k == pygame.K_1:
+                    temporal, scale = False, 0.50
+                elif k == pygame.K_2:
+                    temporal, scale = False, 0.75
+                elif k == pygame.K_3:
+                    temporal, scale = False, 1.00
+                elif k == pygame.K_4:
+                    temporal = True
+                elif k == pygame.K_t:
+                    hour_offset = 0.0
+                elif k == pygame.K_o:
+                    camera.reset()
+                    camera.pos[1] = max(camera.pos[1], engine.terrain_height_at(camera.pos[0], camera.pos[2]) + 140.0)
+                elif k == pygame.K_p:
+                    capture_path = f"cuenca_obs_{datetime.now():%Y%m%d_%H%M%S}.png"
+                elif k in (pygame.K_g, pygame.K_h):
+                    d_cov = -0.15 if k == pygame.K_g else 0.15
+                    a = engine.atmos
+                    engine.use_goes = False
+                    engine.set_atmos(replace(
+                        a, low=min(max(a.low + d_cov, 0.0), 0.96),
+                        mid=min(max(a.mid + d_cov, 0.0), 0.96),
+                        high=min(max(a.high + d_cov, 0.0), 0.98), source="Manual"
+                    ), reinit=False)
+                elif k == pygame.K_v:
+                    a = engine.atmos
+                    engine.set_atmos(replace(a, precip_mm=0.0 if a.precip_mm > 0.5 else 2.2, source="Manual"), reinit=False)
+                elif k == pygame.K_b:
+                    engine.use_goes = True
+                    engine.set_atmos(live_atmos, reinit=False)
+
+        width, height = pygame.display.get_window_size()
+        if width < 16 or height < 16:
+            time.sleep(0.05)
+            continue
+
+        if mouse_locked or dragging:
+            camera.look(*pygame.mouse.get_rel())
+        else:
+            pygame.mouse.get_rel()
+
+        keys = pygame.key.get_pressed()
+        fast = 4.0 if (keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]) else 1.0
+        hour_offset += (keys[pygame.K_e] - keys[pygame.K_q]) * 0.65 * fast * dt
+        camera.move(keys, dt, engine)
+
+        when = datetime.now(TZ_EC) + timedelta(hours=hour_offset)
+        ek = int(when.timestamp() // 2)
+        if ek != env_key:
+            env_key = ek
+            env = compute_environment(when, valley_asl, engine.atmos.cirrus_alt_m)
+
+        if not paused:
+            phys_accum += dt
+            if phys_accum >= phys_interval:
+                phys_accum = min(phys_accum - phys_interval, phys_interval)
+                ms = engine.step_physics(env["sun_y"])
+                phys_ms_ema = 0.88 * phys_ms_ema + 0.12 * ms
+            jl = min(int(engine.low_layer[0] / DY), NY - 1)
+            sim_dt = DT_SIM * PHYS_HZ * dt
+            drift = (drift + np.array((engine.U_prof[jl], 0.12, engine.W_prof[jl])) * sim_dt) % NOISE_TILE_M
+            cirrus_drift = (cirrus_drift + np.array((engine.U_prof[-1], engine.W_prof[-1])) * sim_dt) % (240_000.0, 240_000.0)
+
+        hud_timer += dt
+        if show_hud and hud_timer >= 0.18:
+            hud_timer = 0.0
+            if probe_follow_cam:
+                probe_data = engine.read_column_probe((camera.pos[0], camera.pos[2]))
+                p_lbl = f"CAM {camera.pos[0]/1000:+.1f},{camera.pos[2]/1000:+.1f}km"
+            else:
+                probe_data = engine.read_column_probe(None)
+                p_lbl = "CENTRO"
+            hud.update(probe_data, engine.atmos, engine.sim_cover, p_lbl, refresh_state["busy"])
+
+        aspect = width / float(height)
+        vp = camera.view_proj(aspect)
+        right, up, fwd = camera.basis()
+        tan_y = math.tan(math.radians(FOV_Y) * 0.5)
+
+        uniforms = dict(env["uniforms"])
+        uniforms.update({
+            "uDomain": (LX, LY, LZ), "uCamPos": camera.pos,
+            "uCamRot": np.vstack((right, up, -fwd)), "uTan": (tan_y * aspect, tan_y),
+            "uBlend": float(min(max(phys_accum / phys_interval, 0.0), 1.0)),
+            "uDetail": int(detail), "uDrift": drift, "uCirrusDrift": cirrus_drift,
+            "uCirrusCover": float(engine.atmos.high), "uCirrusThr": float(engine.cirrus_thr),
+            "uTime": float((time.perf_counter() - started) % 1000.0),
+        })
+
+        engine.render(
+            (width, height), scale, temporal, uniforms, vp, prev_vp,
+            env["sun_y"], valley_asl + camera.pos[1], hud.tex, show_hud
+        )
+        prev_vp = vp
+
+        if capture_path:
+            px_bytes = ctx.screen.read(viewport=(0, 0, width, height), components=3)
+            img = pygame.image.frombuffer(px_bytes, (width, height), "RGB")
+            pygame.image.save(pygame.transform.flip(img, False, True), capture_path)
+            print(f"[Captura] Guardada en {capture_path}")
+            capture_path = None
+
+        pygame.display.flip()
+
+        title_timer += dt
+        if title_timer >= 0.4:
+            title_timer = 0.0
+            mode_tag = "Bayer2x2" if temporal else f"{scale:.2f}x"
+            st = "PAUSA" if paused else f"GPU {phys_ms_ema:.1f}ms"
+            sc_l, sc_m = engine.sim_cover
+            if abs(hour_offset) > 1e-3:
+                time_tag = f"Sol {when:%H:%M} [{hour_offset:+.1f}h] (Obs {engine.atmos.stamp})"
+            else:
+                time_tag = f"Sol {when:%H:%M} (Obs {engine.atmos.stamp})"
+            pygame.display.set_caption(
+                f"Cuenca Obs 3D [{engine.atmos.source}] {time_tag} | "
+                f"{clock.get_fps():.0f} FPS | {st} | {mode_tag} | "
+                f"Sim {100*sc_l:.0f}/{100*sc_m:.0f}% | {describe_atmos(engine.atmos)}"
+            )
+
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()
