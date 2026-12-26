@@ -185,8 +185,9 @@ def test_unified_saturation_and_dewpoint_pipeline_cpu_gpu():
     assert np.allclose(es_ratio, rh, rtol=1e-10, atol=1e-10)
 
     # GPU CS_COLUMN_PROBE usa exactamente las mismas constantes (17.625, 243.04) y ya no 17.27/237.3
-    assert "17.625" in sn.CS_COLUMN_PROBE and "243.04" in sn.CS_COLUMN_PROBE
-    assert "17.27" not in sn.CS_COLUMN_PROBE and "237.3" not in sn.CS_COLUMN_PROBE
+    probe_glsl = sn.prep_glsl(sn.CS_COLUMN_PROBE)
+    assert "17.625" in probe_glsl and "243.04" in probe_glsl
+    assert "17.27" not in probe_glsl and "237.3" not in probe_glsl
 
 
 def test_goes_offline_dqf_units_skew_stale_missing_and_corrupt():

@@ -57,21 +57,33 @@ import requests
 # 1. CONFIGURACIÓN GEOGRÁFICA Y DOMINIOS MÉTRICOS (UTM 17S)
 # =============================================================================
 
-LAT, LON = -2.9001, -79.0059
-TZ_EC = timezone(timedelta(hours=-5))
+from cuenca_sim.constants import (
+    CP,
+    EPS_GAS,
+    ES_A_HPA,
+    ES_B_WATER,
+    ES_C_WATER,
+    G_ACCEL,
+    LAT,
+    LON,
+    LV,
+    RD,
+    REG_SPAN as REG_SPAN_M,
+    RV,
+    SCHEMA_VER,
+    TERRAIN_N as GRID_N,
+    TERRAIN_SPAN as SPAN_M,
+    TZ_EC,
+)
+
 CRS_WGS84 = "EPSG:4326"
 CRS_UTM17S = "EPSG:32717"
 
-SPAN_M = 40_000.0        # Dominio de simulación local: 40 km × 40 km
-GRID_N = 512             # ~78.1 m/píxel en la malla unificada
 LC_SUB = 8               # 512 * 8 = 4096 (~9.76 m/px: resolución nativa de ESA WorldCover)
 LC_HI_N = GRID_N * LC_SUB
 DX_M = SPAN_M / GRID_N
 
-REG_SPAN_M = 240_000.0   # Contexto mesoescalar GOES-19: 240 km × 240 km
 REG_N = 240              # 1 km/píxel
-
-SCHEMA_VER = 3
 # Fase 6.5 / 6.6: umbrales documentados de frescura, desfase GOES y reintentos HTTP
 MAX_GOES_SKEW_MIN = 20.0   # min; cadencia Full Disk GOES-19 = 10 min (desfase > 20 min rechaza auxiliar)
 WARN_GOES_AGE_MIN = 45.0   # min; aviso si el producto GOES más reciente supera 45 min
@@ -100,8 +112,7 @@ STATIC_NPZ = os.path.join(OUT_DIR, "cuenca_static_gis.npz")
 LIVE_NPZ = os.path.join(OUT_DIR, "cuenca_live_atmos.npz")
 DIAG_PNG = os.path.join(OUT_DIR, "cuenca_data_check.png")
 
-G_ACCEL, CP, RD, RV, LV = 9.80665, 1004.0, 287.05, 461.50, 2.501e6
-EPS_GAS = RD / RV
+# G_ACCEL, CP, RD, RV, LV, EPS_GAS importados desde cuenca_sim.constants (Fase 8.2)
 
 # Propiedades físicas por clase ESA WorldCover 2021: (albedo, z0 [m], peso calor sensible)
 ESA_PHYSICS = {
@@ -415,9 +426,7 @@ def build_or_load_static_gis(grid: dict, rebuild: bool = False) -> dict:
 # Constantes de presión de saturación sobre agua líquida: Alduchov & Eskridge (1996),
 # J. Appl. Meteor., 35, 601-609 (error relativo < 0.4% en [-40, 50] °C).
 # Unificadas entre pipeline, CPU (Sim_Nubes.py) y GPU (CS_COMMON / CS_COLUMN_PROBE).
-ES_A_HPA = 6.1094     # hPa, presión de saturación a 0 °C
-ES_B_WATER = 17.625   # adimensional
-ES_C_WATER = 243.04   # °C
+# ES_A_HPA, ES_B_WATER, ES_C_WATER importados desde cuenca_sim.constants (Fase 8.2)
 
 
 def es_water_hpa(temp_c: np.ndarray) -> np.ndarray:

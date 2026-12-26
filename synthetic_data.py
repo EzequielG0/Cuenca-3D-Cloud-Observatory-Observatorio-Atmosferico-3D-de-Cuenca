@@ -13,10 +13,14 @@ import argparse
 import os
 import numpy as np
 
-# Constantes físicas locales (coherentes con Sim_Nubes.py)
-G_ACCEL = 9.80665
-RD = 287.05
-EPS_GAS = 287.05 / 461.50
+from cuenca_sim.constants import (
+    EPS_GAS,
+    ES_A_HPA,
+    ES_B_WATER,
+    ES_C_WATER,
+    G_ACCEL,
+    RD,
+)
 
 DEFAULT_DATETIME_ISO = "2026-03-20T15:00:00-05:00"
 DEFAULT_VALLEY_ASL = 2550.0
@@ -24,13 +28,13 @@ DEFAULT_VALLEY_ASL = 2550.0
 
 def _es_water_hpa(t_c: np.ndarray) -> np.ndarray:
     tc = np.clip(t_c, -75.0, 55.0)
-    return 6.1094 * np.exp((17.625 * tc) / (tc + 243.04))
+    return ES_A_HPA * np.exp((ES_B_WATER * tc) / (tc + ES_C_WATER))
 
 
 def _dewpoint_from_t_rh(t_c: np.ndarray, rh_pct: np.ndarray) -> np.ndarray:
     rh = np.clip(rh_pct / 100.0, 0.01, 1.0)
-    gam = np.log(rh) + (17.625 * t_c) / (243.04 + t_c)
-    return (243.04 * gam) / (17.625 - gam)
+    gam = np.log(rh) + (ES_B_WATER * t_c) / (ES_C_WATER + t_c)
+    return (ES_C_WATER * gam) / (ES_B_WATER - gam)
 
 
 def generate_synthetic_static_gis(
