@@ -168,6 +168,17 @@ from .shaders import (
     prep_glsl,
 )
 from .solver import GPUCloudObservatory, create_headless_context, validate_opengl_context
+from .validation import (
+    INDEPENDENT_SOURCES_CATALOG,
+    VALIDATION_REGIMES,
+    EvaluationObs,
+    ForcingSpec,
+    compute_categorical_skill,
+    compute_scalar_metrics,
+    parse_metar_secu,
+    run_multi_regime_validation,
+    validate_forcing_eval_split,
+)
 
 __all__ = [
     "AtmosDataset",
