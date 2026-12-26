@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuenca-cloud-observatory"
+version = "0.8.0"
+description = "Observatorio Atmosférico 3D GPU de Cuenca, Ecuador (solver anelástico + microfísica + GOES-19)"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy==2.1.3",
+    "moderngl==5.13.0",
+    "pygame-ce==2.5.9",
+    "pillow==11.1.0",
+    "scipy==1.15.2",
+    "requests==2.32.5",
+    "pyproj==3.7.2",
+    "matplotlib==3.10.1",
+]
+
+[project.optional-dependencies]
+gis = [
+    "rasterio==1.4.3",
+    "h5py==3.12.1",
+]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.9.6",
+    "mypy==1.15.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+filterwarnings = [
+    "ignore:_pytest.python.CallSpec2:DeprecationWarning",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = ["baseline", "synthetic_data", ".git", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E501",  # líneas largas documentadas en fórmulas/comentarios científicos
+    "E702",  # múltiples sentencias en una línea en asignaciones compactas de vectores
+]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = false
+files = ["cuenca_sim"]
