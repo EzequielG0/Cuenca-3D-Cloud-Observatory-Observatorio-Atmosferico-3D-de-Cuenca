@@ -79,9 +79,11 @@ VORT_EPS = 0.008
 TAU_WIND, TAU_Q, TAU_THETA, TAU_W = 260.0, 300.0, 700.0, 160.0
 # Fase 2: relajación térmica interior separada de la esponja (s; >3x periodo BV típico ~550 s; rango [600, inf])
 TAU_THETA_RELAX = 1800.0
-# Amortiguamiento vertical y difusión explícita (desactivables en pruebas físicas)
+# Amortiguamiento vertical y viscosidad/difusividad física de subescala (Fase 4.5)
+# NU_VEL_M2S [m^2/s]: viscosidad turbulenta LES/mesoescala para dx~250m (rango [50, 300] m^2/s)
+# KAPPA_TH_M2S [m^2/s]: difusividad escalar (Pr_t = 1.25 -> 120 m^2/s; estabilidad explícita r ~ 0.14 << 1)
 TAU_W_DAMP = 95.0
-DIFF_VEL, DIFF_TH = 0.08, 0.06
+NU_VEL_M2S, KAPPA_TH_M2S = 150.0, 120.0
 # Límites de seguridad física (Fase 2.5):
 # - THETA_P_CLAMP [K]: excursión adiabática seca máxima en 6.4 km (~3.5 K/km * 6.4 km = 22.4 K -> 25 K)
 # - BUOY_CLAMP [m/s^2]: g * (15 K / 300 K) ~ 0.49 m/s^2 -> 0.50 m/s^2
@@ -468,8 +470,11 @@ GLSL_DEFINES = {
 }
 
 
-def prep_glsl(src: str) -> str:
-    return "#version 430 core\n" + "".join(f"#define {k} {v}\n" for k, v in GLSL_DEFINES.items()) + src
+def prep_glsl(src: str, overrides: dict | None = None) -> str:
+    defs = dict(GLSL_DEFINES)
+    if overrides:
+        defs.update(overrides)
+    return "#version 430 core\n" + "".join(f"#define {k} {v}\n" for k, v in defs.items()) + src
 
 
 CS_COMMON = """
@@ -834,30 +839,39 @@ uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
 uniform vec4 uLowLayer, uMidLayer;
 uniform vec2 uShiftLow, uShiftMid, uBias;
 uniform float uPhase, uSunUp, uPrecipBoost, uLift, uCapeNorm;
-uniform float uThetaRelaxRate, uWDampRate, uDiffVel, uDiffTh, uDt;
-uniform int uUseGoes, uForcingEnable, uSpongeEnable, uMicroEnable;
+uniform float uThetaRelaxRate, uWDampRate, uNuVel, uKappaTh, uDt;
+uniform int uUseGoes, uForcingEnable, uSpongeEnable, uMicroEnable, uOroBlendEnable;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
 
-vec3 lapVel(ivec3 g, vec3 vc) {
-    vec3 s = texelFetch(uVelIn, clamp(g+ivec3(1,0,0), ivec3(0), GRID-1), 0).xyz
-           + texelFetch(uVelIn, clamp(g-ivec3(1,0,0), ivec3(0), GRID-1), 0).xyz
-           + texelFetch(uVelIn, clamp(g+ivec3(0,1,0), ivec3(0), GRID-1), 0).xyz
-           + texelFetch(uVelIn, clamp(g-ivec3(0,1,0), ivec3(0), GRID-1), 0).xyz
-           + texelFetch(uVelIn, clamp(g+ivec3(0,0,1), ivec3(0), GRID-1), 0).xyz
-           + texelFetch(uVelIn, clamp(g-ivec3(0,0,1), ivec3(0), GRID-1), 0).xyz;
-    return s - 6.0 * vc;
+vec3 velNb(ivec3 nb, vec3 vc) {
+    if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z || nb.y >= GRID.y) return vc;
+    if (nb.y < 0 || !isFluidCell(nb, GRID, CELL, uTerrainTex)) return vec3(0.0);
+    return texelFetch(uVelIn, nb, 0).xyz;
+}
+vec3 lapVelMetric(ivec3 g, vec3 vc) {
+    // Fase 4.5: laplaciano físico [m^-2] con métricas dx^-2, dy^-2, dz^-2
+    float invDx2 = 1.0 / (CELL.x * CELL.x);
+    float invDy2 = 1.0 / (CELL.y * CELL.y);
+    float invDz2 = 1.0 / (CELL.z * CELL.z);
+    vec3 lx = (velNb(g+ivec3(1,0,0), vc) - 2.0 * vc + velNb(g-ivec3(1,0,0), vc)) * invDx2;
+    vec3 ly = (velNb(g+ivec3(0,1,0), vc) - 2.0 * vc + velNb(g-ivec3(0,1,0), vc)) * invDy2;
+    vec3 lz = (velNb(g+ivec3(0,0,1), vc) - 2.0 * vc + velNb(g-ivec3(0,0,1), vc)) * invDz2;
+    return lx + ly + lz;
 }
 vec4 thNb(ivec3 nb, vec4 tc) {
     return isFluidCell(nb, GRID, CELL, uTerrainTex) ? texelFetch(uThermoIn, nb, 0) : tc;
 }
-vec4 lapTh(ivec3 g, vec4 tc) {
-    // Fase 3.5: condición de Neumann homogénea (flujo cero) en celdas sólidas y bordes del dominio
-    vec4 s = thNb(g+ivec3(1,0,0), tc) + thNb(g-ivec3(1,0,0), tc)
-           + thNb(g+ivec3(0,1,0), tc) + thNb(g-ivec3(0,1,0), tc)
-           + thNb(g+ivec3(0,0,1), tc) + thNb(g-ivec3(0,0,1), tc);
-    return s - 6.0 * tc;
+vec4 lapThMetric(ivec3 g, vec4 tc) {
+    // Fase 3.5 + 4.5: laplaciano físico [m^-2] con Neumann homogénea en celdas sólidas y bordes
+    float invDx2 = 1.0 / (CELL.x * CELL.x);
+    float invDy2 = 1.0 / (CELL.y * CELL.y);
+    float invDz2 = 1.0 / (CELL.z * CELL.z);
+    vec4 lx = (thNb(g+ivec3(1,0,0), tc) - 2.0 * tc + thNb(g-ivec3(1,0,0), tc)) * invDx2;
+    vec4 ly = (thNb(g+ivec3(0,1,0), tc) - 2.0 * tc + thNb(g-ivec3(0,1,0), tc)) * invDy2;
+    vec4 lz = (thNb(g+ivec3(0,0,1), tc) - 2.0 * tc + thNb(g-ivec3(0,0,1), tc)) * invDz2;
+    return lx + ly + lz;
 }
 
 void main() {
@@ -880,8 +894,10 @@ void main() {
         return;
     }
 
-    if (uDiffVel > 0.0) vel += uDiffVel * lapVel(gid, vel);
-    if (uDiffTh > 0.0)  th  += uDiffTh  * lapTh(gid, th);
+    float invH2Sum = 2.0 / (CELL.x * CELL.x) + 2.0 / (CELL.y * CELL.y) + 2.0 / (CELL.z * CELL.z);
+    float maxNuStable = 0.45 / max(uDt * invH2Sum, 1e-12);
+    if (uNuVel > 0.0)   vel += min(uNuVel, maxNuStable) * uDt * lapVelMetric(gid, vel);
+    if (uKappaTh > 0.0) th  += min(uKappaTh, maxNuStable) * uDt * lapThMetric(gid, th);
 
     float th_p = th.x, qv = max(th.y, 0.0), qc = max(th.z, 0.0), qi = max(th.w, 0.0);
     float yc = (float(gid.y) + 0.5) * CELL.y;
@@ -984,7 +1000,7 @@ void main() {
     float wDamp = 1.0 + uDt * uWDampRate;
     vel.y = (vel.y + clamp(buoy, -BUOY_CLAMP, BUOY_CLAMP) * uDt) * (1.0 - topSp) * (1.0 - 0.45 * latSp) / wDamp;
 
-    if (uForcingEnable == 1 && nearG) {
+    if (uForcingEnable == 1 && uOroBlendEnable == 1 && nearG) {
         ivec2 xl = ivec2(max(gid.x - 1, 0), gid.z), xr = ivec2(min(gid.x + 1, GRID.x - 1), gid.z);
         ivec2 zd = ivec2(gid.x, max(gid.z - 1, 0)), zu = ivec2(gid.x, min(gid.z + 1, GRID.z - 1));
         float dhdx = (terrainAtCell(xr, GRID.xz, uTerrainTex) - terrainAtCell(xl, GRID.xz, uTerrainTex)) / (float(xr.x - xl.x) * CELL.x);
@@ -1018,15 +1034,26 @@ void main() {
 
 CS_VORT_DIV = CS_COMMON + """
 uniform sampler3D uVelIn, uVortIn;
-uniform sampler2D uTerrainTex;
+uniform sampler2D uTerrainTex, uEnvTex;
 uniform float uVortEps, uDt;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(r32f,    binding = 1) writeonly uniform image3D uRhsOut;
 float fwm(ivec3 c) { return texelFetch(uVortIn, clamp(c, ivec3(0), GRID - 1), 0).w; }
-vec3 fvo(ivec3 c) {
-    if (c.y < 0 || c.y >= GRID.y) return vec3(0.0);
-    ivec3 cc = clamp(c, ivec3(0), GRID - 1);
-    return isFluidCell(cc, GRID, CELL, uTerrainTex) ? texelFetch(uVelIn, cc, 0).xyz : vec3(0.0);
+float rhoAtY(int j) {
+    return texelFetch(uEnvTex, ivec2(clamp(j, 0, GRID.y - 1), 2), 0).z;
+}
+// Flujo másico conservativo en la cara entre g y nb (Fase 4.1 + 4.2 + 4.4):
+// - Caras sólido-fluido y techo/suelo: flujo normal = 0 (consistente con Neumann en Poisson)
+// - Caras laterales abiertas: flujo = rho0 * u_c (consistente con Dirichlet p' = 0)
+float faceMassFlux(ivec3 g, ivec3 nb, int axis, vec3 velG, float rhoG) {
+    if (nb.y < 0 || nb.y >= GRID.y) return 0.0;
+    if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z) {
+        return rhoG * velG[axis];
+    }
+    if (!isFluidCell(nb, GRID, CELL, uTerrainTex)) return 0.0;
+    vec3 velNb = texelFetch(uVelIn, nb, 0).xyz;
+    float rhoNb = rhoAtY(nb.y);
+    return 0.5 * (rhoG * velG[axis] + rhoNb * velNb[axis]);
 }
 void main() {
     ivec3 g = ivec3(gl_GlobalInvocationID);
@@ -1040,11 +1067,18 @@ void main() {
                    (fwm(g+ivec3(0,0,1))-fwm(g-ivec3(0,0,1)))/(2.0*CELL.z));
     if (uVortEps > 0.0) vel += (uDt * uVortEps * pow(CELL.x * CELL.y * CELL.z, 1.0 / 3.0)) * cross(gr / (length(gr) + 1e-10), w);
     if (g.y == GRID.y - 1) vel.y = 0.0;
-    float div = (fvo(g+ivec3(1,0,0)).x - fvo(g-ivec3(1,0,0)).x)/(2.0*CELL.x)
-              + (fvo(g+ivec3(0,1,0)).y - fvo(g-ivec3(0,1,0)).y)/(2.0*CELL.y)
-              + (fvo(g+ivec3(0,0,1)).z - fvo(g-ivec3(0,0,1)).z)/(2.0*CELL.z);
+
+    float rhoG = rhoAtY(g.y);
+    float fxP = faceMassFlux(g, g + ivec3(1,0,0), 0, vel, rhoG);
+    float fxM = faceMassFlux(g, g - ivec3(1,0,0), 0, vel, rhoG);
+    float fyP = faceMassFlux(g, g + ivec3(0,1,0), 1, vel, rhoG);
+    float fyM = faceMassFlux(g, g - ivec3(0,1,0), 1, vel, rhoG);
+    float fzP = faceMassFlux(g, g + ivec3(0,0,1), 2, vel, rhoG);
+    float fzM = faceMassFlux(g, g - ivec3(0,0,1), 2, vel, rhoG);
+
+    float massDiv = (fxP - fxM) / CELL.x + (fyP - fyM) / CELL.y + (fzP - fzM) / CELL.z;
     imageStore(uVelOut, g, vec4(vel, 0.0));
-    imageStore(uRhsOut, g, vec4(-div, 0.0, 0.0, 0.0));
+    imageStore(uRhsOut, g, vec4(-massDiv, 0.0, 0.0, 0.0));
 }
 """
 
@@ -1126,14 +1160,16 @@ void main() {
 
 CS_PROJECT_PACK = CS_COMMON + """
 uniform sampler3D uVelIn, uPresIn, uThermoIn, uPrecipIn;
-uniform sampler2D uTerrainTex;
+uniform sampler2D uTerrainTex, uEnvTex;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba16f, binding = 1) writeonly uniform image3D uCloudSnapOut;
 
-float pGrad(ivec3 nb, float pC) {
-    if (nb.y < 0 || nb.y >= GRID.y) return pC;
-    if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z) return 0.0;
-    return isFluidCell(nb, GRID, CELL, uTerrainTex) ? texelFetch(uPresIn, nb, 0).r : pC;
+// Gradiente de presión en cara consistente con Neumann en sólido/techo/suelo y Dirichlet p=0 en laterales
+float faceGradP(ivec3 nb, float pC, float dx, float signDir) {
+    if (nb.y < 0 || nb.y >= GRID.y) return 0.0;
+    if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z) return signDir * (0.0 - pC) / dx;
+    if (!isFluidCell(nb, GRID, CELL, uTerrainTex)) return 0.0;
+    return signDir * (texelFetch(uPresIn, nb, 0).r - pC) / dx;
 }
 void main() {
     ivec3 g = ivec3(gl_GlobalInvocationID);
@@ -1149,10 +1185,12 @@ void main() {
     if (!fl) { imageStore(uVelOut, g, vec4(0.0)); return; }
 
     float pC = texelFetch(uPresIn, g, 0).r;
+    float invRho = 1.0 / max(texelFetch(uEnvTex, ivec2(g.y, 2), 0).z, 0.1);
     vec3 vel = texelFetch(uVelIn, g, 0).xyz;
-    vel.x -= (pGrad(g+ivec3(1,0,0), pC) - pGrad(g-ivec3(1,0,0), pC)) / (2.0 * CELL.x);
-    vel.y -= (pGrad(g+ivec3(0,1,0), pC) - pGrad(g-ivec3(0,1,0), pC)) / (2.0 * CELL.y);
-    vel.z -= (pGrad(g+ivec3(0,0,1), pC) - pGrad(g-ivec3(0,0,1), pC)) / (2.0 * CELL.z);
+    float gx = 0.5 * (faceGradP(g+ivec3(1,0,0), pC, CELL.x, 1.0) + faceGradP(g-ivec3(1,0,0), pC, CELL.x, -1.0));
+    float gy = 0.5 * (faceGradP(g+ivec3(0,1,0), pC, CELL.y, 1.0) + faceGradP(g-ivec3(0,1,0), pC, CELL.y, -1.0));
+    float gz = 0.5 * (faceGradP(g+ivec3(0,0,1), pC, CELL.z, 1.0) + faceGradP(g-ivec3(0,0,1), pC, CELL.z, -1.0));
+    vel -= invRho * vec3(gx, gy, gz);
     if (g.y == GRID.y - 1) vel.y = 0.0;
     imageStore(uVelOut, g, vec4(vel, 0.0));
 }
@@ -1876,7 +1914,7 @@ class ObservatoryHUD:
         col_w, row_h = max(1, lw // 108), lh / float(NY)
         for idx, col_arr in enumerate(self.history):
             x0 = lx + idx * col_w
-            for j in range(NY):
+            for j in range(self.ny):
                 v = float(col_arr[j])
                 if v > 0.04:
                     y0 = int(ly + lh - (j + 1) * row_h)
@@ -1963,8 +2001,17 @@ def create_headless_context() -> moderngl.Context:
 
 class GPUCloudObservatory:
     def __init__(self, ctx: moderngl.Context, terrain_rgba: np.ndarray, biomes_rgba: np.ndarray,
-                 valley_asl: float, max_h: float, atmos: AtmosDataset):
+                 valley_asl: float, max_h: float, atmos: AtmosDataset,
+                 grid_dim: tuple[int, int, int] = (NX, NY, NZ)):
         self.ctx = ctx
+        self.nx, self.ny, self.nz = int(grid_dim[0]), int(grid_dim[1]), int(grid_dim[2])
+        self.cnx, self.cny, self.cnz = self.nx // 2, self.ny // 2, self.nz // 2
+        self.dx, self.dy, self.dz = LX / self.nx, LY / self.ny, LZ / self.nz
+        self.glsl_overrides = {
+            "NX": self.nx, "NY": self.ny, "NZ": self.nz,
+            "CNX": self.cnx, "CNY": self.cny, "CNZ": self.cnz,
+            "DX": f"{self.dx:.4f}", "DY": f"{self.dy:.4f}", "DZ": f"{self.dz:.4f}",
+        }
         self.valley_asl = valley_asl
         self.terrain_h = terrain_rgba[..., 0].copy()
         self.max_terrain_h = max_h
@@ -1990,10 +2037,10 @@ class GPUCloudObservatory:
         self.t_noise.filter = (moderngl.LINEAR, moderngl.LINEAR)
         self.t_noise.repeat_x = self.t_noise.repeat_y = self.t_noise.repeat_z = True
 
-        self.t_env = ctx.texture((NY, 3), 4, dtype="f4")
-        self.t_probe = ctx.texture((NY, 2), 4, dtype="f4")
+        self.t_env = ctx.texture((self.ny, 3), 4, dtype="f4")
+        self.t_probe = ctx.texture((self.ny, 2), 4, dtype="f4")
         self.t_cover = ctx.texture((16, 16), 4, dtype="f4")
-        self.t_surf_precip = ctx.texture((NX, NZ), 1, dtype="f4")
+        self.t_surf_precip = ctx.texture((self.nx, self.nz), 1, dtype="f4")
         self.t_surf_precip.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self.t_dummy_hud = ctx.texture((1, 1), 4, bytes(4))
         for t in (self.t_env, self.t_probe, self.t_cover):
@@ -2005,7 +2052,7 @@ class GPUCloudObservatory:
             t.repeat_x = t.repeat_y = t.repeat_z = False
             return t
 
-        fine, coarse = (NX, NY, NZ), (CNX, CNY, CNZ)
+        fine, coarse = (self.nx, self.ny, self.nz), (self.cnx, self.cny, self.cnz)
         self.vel = [vol3d(fine, 4), vol3d(fine, 4)]
         self.vel_star = vol3d(fine, 4)
         self.thermo = [vol3d(fine, 4), vol3d(fine, 4)]
@@ -2019,18 +2066,18 @@ class GPUCloudObservatory:
         self.cloud_snap = [vol3d(fine, 4, "f2"), vol3d(fine, 4, "f2")]
         self.vi = self.ti = self.ri = self.ci = 0
 
-        self.cs_init = ctx.compute_shader(prep_glsl(CS_INIT))
-        self.cs_adv_fwd = ctx.compute_shader(prep_glsl(CS_ADVECT_FWD))
-        self.cs_adv_mc = ctx.compute_shader(prep_glsl(CS_ADVECT_MACCORMACK))
-        self.cs_forces = ctx.compute_shader(prep_glsl(CS_THERMO_FORCES))
-        self.cs_vort = ctx.compute_shader(prep_glsl(CS_VORTICITY))
-        self.cs_vort_div = ctx.compute_shader(prep_glsl(CS_VORT_DIV))
-        self.cs_rbgs = ctx.compute_shader(prep_glsl(CS_RBGS))
-        self.cs_mg_res = ctx.compute_shader(prep_glsl(CS_MG_RESTRICT))
-        self.cs_mg_pro = ctx.compute_shader(prep_glsl(CS_MG_PROLONG))
-        self.cs_proj = ctx.compute_shader(prep_glsl(CS_PROJECT_PACK))
-        self.cs_probe = ctx.compute_shader(prep_glsl(CS_COLUMN_PROBE))
-        self.cs_cover = ctx.compute_shader(prep_glsl(CS_COVER))
+        self.cs_init = ctx.compute_shader(prep_glsl(CS_INIT, self.glsl_overrides))
+        self.cs_adv_fwd = ctx.compute_shader(prep_glsl(CS_ADVECT_FWD, self.glsl_overrides))
+        self.cs_adv_mc = ctx.compute_shader(prep_glsl(CS_ADVECT_MACCORMACK, self.glsl_overrides))
+        self.cs_forces = ctx.compute_shader(prep_glsl(CS_THERMO_FORCES, self.glsl_overrides))
+        self.cs_vort = ctx.compute_shader(prep_glsl(CS_VORTICITY, self.glsl_overrides))
+        self.cs_vort_div = ctx.compute_shader(prep_glsl(CS_VORT_DIV, self.glsl_overrides))
+        self.cs_rbgs = ctx.compute_shader(prep_glsl(CS_RBGS, self.glsl_overrides))
+        self.cs_mg_res = ctx.compute_shader(prep_glsl(CS_MG_RESTRICT, self.glsl_overrides))
+        self.cs_mg_pro = ctx.compute_shader(prep_glsl(CS_MG_PROLONG, self.glsl_overrides))
+        self.cs_proj = ctx.compute_shader(prep_glsl(CS_PROJECT_PACK, self.glsl_overrides))
+        self.cs_probe = ctx.compute_shader(prep_glsl(CS_COLUMN_PROBE, self.glsl_overrides))
+        self.cs_cover = ctx.compute_shader(prep_glsl(CS_COVER, self.glsl_overrides))
 
         self.p_lut, self.v_lut = self._fs_prog(LUT_FRAG)
         self.p_sky, self.v_sky = self._fs_prog(SKY_BG_FRAG)
@@ -2072,8 +2119,9 @@ class GPUCloudObservatory:
         self.sedimentation_enabled = True
         self.tau_theta_relax: float | None = TAU_THETA_RELAX
         self.tau_w_damp: float | None = TAU_W_DAMP
-        self.diff_vel = DIFF_VEL
-        self.diff_th = DIFF_TH
+        self.nu_vel_m2s = NU_VEL_M2S
+        self.kappa_th_m2s = KAPPA_TH_M2S
+        self.orographic_blend_enabled = False
         self.vort_eps = VORT_EPS
         self.dt_sim = DT_SIM
         self.atmos = atmos
@@ -2091,7 +2139,7 @@ class GPUCloudObservatory:
 
     def set_atmos(self, a: AtmosDataset, reinit: bool = False) -> None:
         self.atmos = a
-        y = (np.arange(NY, dtype=np.float64) + 0.5) * DY
+        y = (np.arange(self.ny, dtype=np.float64) + 0.5) * self.dy
 
         T0 = np.interp(y, a.z_agl, a.t_c + 273.15)
         p0 = np.exp(np.interp(y, a.z_agl, np.log(a.p_hpa)))
@@ -2106,9 +2154,9 @@ class GPUCloudObservatory:
         spd_hi = math.hypot(u_hi, w_hi)
         self.upper_wind_dir = (u_hi / spd_hi, w_hi / spd_hi) if spd_hi > 0.1 else (1.0, 0.0)
 
-        k_top = min(8, NY - 1)
-        dth_dz = max(float(th0[k_top] - th0[0]) / (k_top * DY), 1e-4)
-        n_bv = math.sqrt(G_ACCEL * dth_dz / float(th0[min(4, NY - 1)]))
+        k_top = min(8, self.ny - 1)
+        dth_dz = max(float(th0[k_top] - th0[0]) / (k_top * self.dy), 1e-4)
+        n_bv = math.sqrt(G_ACCEL * dth_dz / float(th0[min(4, self.ny - 1)]))
         spd_1km = math.hypot(float(np.interp(1000.0, y, self.U_prof)), float(np.interp(1000.0, y, self.W_prof)))
         h_ref = max(self.max_terrain_h, 500.0)
         self.lift = float(np.clip(spd_1km / max(n_bv * h_ref, 1e-3), 0.22, 1.0))
@@ -2127,9 +2175,9 @@ class GPUCloudObservatory:
 
         # Fase 2.2: d(theta0)/dz con diferencias centradas en el interior y unilaterales en extremos
         dth0_dz = np.empty_like(th0)
-        dth0_dz[1:-1] = (th0[2:] - th0[:-2]) / (2.0 * DY)
-        dth0_dz[0] = (th0[1] - th0[0]) / DY
-        dth0_dz[-1] = (th0[-1] - th0[-2]) / DY
+        dth0_dz[1:-1] = (th0[2:] - th0[:-2]) / (2.0 * self.dy)
+        dth0_dz[0] = (th0[1] - th0[0]) / self.dy
+        dth0_dz[-1] = (th0[-1] - th0[-2]) / self.dy
         # Fase 2.3: estado base explícito de vapor qv0_base sin recorte artificial de 0.81
         rh0_base = np.clip(np.interp(y, a.z_agl, a.rh_pct) / 100.0, 0.0, 1.0)
         qv0_base = rh0_base * qvs0
@@ -2139,7 +2187,7 @@ class GPUCloudObservatory:
         self.qv0_base_prof = qv0_base.copy()
         self.rho0_prof = rho0.copy()
 
-        env = np.zeros((3, NY, 4), dtype=np.float32)
+        env = np.zeros((3, self.ny, 4), dtype=np.float32)
         env[0, :, 0], env[0, :, 1], env[0, :, 2], env[0, :, 3] = p0, exner, th0, qvs0
         env[1, :, 0], env[1, :, 1], env[1, :, 2], env[1, :, 3] = self.U_prof, self.W_prof, np.minimum(rh_env, 0.81), wind_weight
         env[2, :, 0], env[2, :, 1], env[2, :, 2], env[2, :, 3] = dth0_dz, qv0_base, rho0, 0.0
@@ -2151,11 +2199,11 @@ class GPUCloudObservatory:
             self._init_fields_gpu()
 
     def _run_fine(self, cs) -> None:
-        cs.run(NX // WG_X, NY // WG_Y, NZ // WG_Z)
+        cs.run((self.nx + WG_X - 1) // WG_X, (self.ny + WG_Y - 1) // WG_Y, (self.nz + WG_Z - 1) // WG_Z)
         self.ctx.memory_barrier()
 
     def _run_coarse(self, cs) -> None:
-        cs.run(CNX // WG_X, CNY // WG_Y, CNZ // WG_Z)
+        cs.run((self.cnx + WG_X - 1) // WG_X, (self.cny + WG_Y - 1) // WG_Y, (self.cnz + WG_Z - 1) // WG_Z)
         self.ctx.memory_barrier()
 
     def _init_fields_gpu(self) -> None:
@@ -2176,7 +2224,7 @@ class GPUCloudObservatory:
 
     def reset_surface_precip(self) -> None:
         """Reinicia el campo 2D de precipitación acumulada en superficie [mm] a cero."""
-        self.t_surf_precip.write(np.zeros((NZ, NX), dtype=np.float32).tobytes())
+        self.t_surf_precip.write(np.zeros((self.nz, self.nx), dtype=np.float32).tobytes())
 
     def _rbgs_pass(self, pres_tex, rhs_tex, grid_dim, cell_dim, iters: int, coarse: bool) -> None:
         rhs_tex.use(0); self.t_terrain.use(1)
@@ -2190,8 +2238,8 @@ class GPUCloudObservatory:
     def _project_and_pack(self) -> None:
         vn, cn = 1 - self.vi, 1 - self.ci
         self.vel[self.vi].use(0); self.pres.use(1); self.thermo[self.ti].use(2)
-        self.precip[self.ri].use(3); self.t_terrain.use(4)
-        set_uniforms(self.cs_proj, {"uVelIn": 0, "uPresIn": 1, "uThermoIn": 2, "uPrecipIn": 3, "uTerrainTex": 4})
+        self.precip[self.ri].use(3); self.t_terrain.use(4); self.t_env.use(5)
+        set_uniforms(self.cs_proj, {"uVelIn": 0, "uPresIn": 1, "uThermoIn": 2, "uPrecipIn": 3, "uTerrainTex": 4, "uEnvTex": 5})
         self.vel[vn].bind_to_image(0, read=False, write=True)
         self.cloud_snap[cn].bind_to_image(1, read=False, write=True)
         self._run_fine(self.cs_proj)
@@ -2256,8 +2304,9 @@ class GPUCloudObservatory:
             "uMicroEnable": 1 if self.microphysics_enabled else 0,
             "uThetaRelaxRate": float(1.0 / self.tau_theta_relax) if (self.damping_enabled and self.tau_theta_relax and self.tau_theta_relax > 0.0) else 0.0,
             "uWDampRate": float(1.0 / self.tau_w_damp) if (self.damping_enabled and self.tau_w_damp and self.tau_w_damp > 0.0) else 0.0,
-            "uDiffVel": float(self.diff_vel) if self.damping_enabled else 0.0,
-            "uDiffTh": float(self.diff_th) if self.damping_enabled else 0.0,
+            "uNuVel": float(self.nu_vel_m2s) if self.damping_enabled else 0.0,
+            "uKappaTh": float(self.kappa_th_m2s) if self.damping_enabled else 0.0,
+            "uOroBlendEnable": 1 if self.orographic_blend_enabled else 0,
             "uDt": dt_step,
         })
         self.vel[vn].bind_to_image(0, read=False, write=True)
@@ -2272,9 +2321,9 @@ class GPUCloudObservatory:
         self._run_fine(self.cs_vort)
 
         vn = 1 - self.vi
-        self.vel[self.vi].use(0); self.vort.use(1); self.t_terrain.use(2)
+        self.vel[self.vi].use(0); self.vort.use(1); self.t_terrain.use(2); self.t_env.use(3)
         set_uniforms(self.cs_vort_div, {
-            "uVelIn": 0, "uVortIn": 1, "uTerrainTex": 2,
+            "uVelIn": 0, "uVortIn": 1, "uTerrainTex": 2, "uEnvTex": 3,
             "uVortEps": float(self.vort_eps) if self.damping_enabled else 0.0,
             "uDt": dt_step,
         })
@@ -2283,8 +2332,8 @@ class GPUCloudObservatory:
         self._run_fine(self.cs_vort_div)
         self.vi = vn
 
-        fine_d, fine_c = (NX, NY, NZ), (DX, DY, DZ)
-        coarse_d, coarse_c = (CNX, CNY, CNZ), (DX * 2.0, DY * 2.0, DZ * 2.0)
+        fine_d, fine_c = (self.nx, self.ny, self.nz), (self.dx, self.dy, self.dz)
+        coarse_d, coarse_c = (self.cnx, self.cny, self.cnz), (self.dx * 2.0, self.dy * 2.0, self.dz * 2.0)
         self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_PRE_SMOOTH, coarse=False)
 
         self.pres.use(0); self.rhs.use(1); self.t_terrain.use(2)
@@ -2303,8 +2352,8 @@ class GPUCloudObservatory:
         self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_POST_SMOOTH, coarse=False)
         self._project_and_pack()
 
-        jl = min(int((self.low_layer[0] + 0.5 * self.low_layer[1]) / DY), NY - 1)
-        jm = min(int((self.mid_layer[0] + 0.5 * self.mid_layer[1]) / DY), NY - 1)
+        jl = min(int((self.low_layer[0] + 0.5 * self.low_layer[1]) / self.dy), self.ny - 1)
+        jm = min(int((self.mid_layer[0] + 0.5 * self.mid_layer[1]) / self.dy), self.ny - 1)
         self.shift_low = (self.shift_low + np.array((self.U_prof[jl] / LX, self.W_prof[jl] / LZ)) * dt_step) % 1.0
         self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * dt_step) % 1.0
         self.phase = (self.phase + dt_step / 2200.0) % (2.0 * math.pi)
@@ -2331,10 +2380,10 @@ class GPUCloudObservatory:
     def _terrain_at_grid_xz(self) -> np.ndarray:
         """Muestrea self.terrain_h en los centros (z, x) de la malla 3D igual que GLSL terrainAtCell."""
         th_h, th_w = self.terrain_h.shape
-        gx = np.arange(NX, dtype=np.float64)
-        gz = np.arange(NZ, dtype=np.float64)
-        wx = ((gx + 0.5) / NX - 0.5) * LX
-        wz = ((gz + 0.5) / NZ - 0.5) * LZ
+        gx = np.arange(self.nx, dtype=np.float64)
+        gz = np.arange(self.nz, dtype=np.float64)
+        wx = ((gx + 0.5) / self.nx - 0.5) * LX
+        wz = ((gz + 0.5) / self.nz - 0.5) * LZ
         u = np.clip(wx / TERRAIN_SPAN + 0.5, 0.001, 0.999)
         v = np.clip(wz / TERRAIN_SPAN + 0.5, 0.001, 0.999)
 
@@ -2357,11 +2406,11 @@ class GPUCloudObservatory:
     def read_fields_3d(self) -> dict[str, np.ndarray]:
         """Lee los campos 3D actuales de la GPU en orden (NZ, NY, NX[, C])."""
         self.ctx.finish()
-        vel = np.frombuffer(self.vel[self.vi].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
-        thermo = np.frombuffer(self.thermo[self.ti].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
-        precip = np.frombuffer(self.precip[self.ri].read(), dtype=np.float32).reshape(NZ, NY, NX)
-        env = np.frombuffer(self.t_env.read(), dtype=np.float32).reshape(3, NY, 4)
-        surf_precip_mm = np.frombuffer(self.t_surf_precip.read(), dtype=np.float32).reshape(NZ, NX)
+        vel = np.frombuffer(self.vel[self.vi].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx, 4)
+        thermo = np.frombuffer(self.thermo[self.ti].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx, 4)
+        precip = np.frombuffer(self.precip[self.ri].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx)
+        env = np.frombuffer(self.t_env.read(), dtype=np.float32).reshape(3, self.ny, 4)
+        surf_precip_mm = np.frombuffer(self.t_surf_precip.read(), dtype=np.float32).reshape(self.nz, self.nx)
         return {"vel": vel, "thermo": thermo, "precip": precip, "env": env, "surf_precip_mm": surf_precip_mm}
 
     def compute_diagnostics(self) -> dict:
@@ -2378,7 +2427,7 @@ class GPUCloudObservatory:
         t0_k = th0 * exner
         rho0 = (p0_hpa * 100.0) / (RD * t0_k)  # kg/m^3
 
-        y_centers = (np.arange(NY, dtype=np.float64) + 0.5) * DY
+        y_centers = (np.arange(self.ny, dtype=np.float64) + 0.5) * self.dy
         h_terr = self._terrain_at_grid_xz()  # (NZ, NX)
         fluid = y_centers[None, :, None] >= h_terr[:, None, :]  # (NZ, NY, NX)
         n_fluid = int(fluid.sum())
@@ -2387,17 +2436,44 @@ class GPUCloudObservatory:
         w = np.where(fluid, vel[..., 1], 0.0)
         v = np.where(fluid, vel[..., 2], 0.0)
 
-        # Divergencia centrada idéntica a CS_VORT_DIV (fvo):
-        # X y Z usan clamp en bordes; Y usa 0 fuera de [0, NY-1]; celdas sólidas -> 0
+        # Divergencia geométrica centrada (para comparación directa con Fase 0)
         u_xp = np.concatenate([u[:, :, 1:], u[:, :, -1:]], axis=2)
         u_xm = np.concatenate([u[:, :, :1], u[:, :, :-1]], axis=2)
-        w_yp = np.concatenate([w[:, 1:, :], np.zeros((NZ, 1, NX), dtype=np.float64)], axis=1)
-        w_ym = np.concatenate([np.zeros((NZ, 1, NX), dtype=np.float64), w[:, :-1, :]], axis=1)
+        w_yp = np.concatenate([w[:, 1:, :], np.zeros((self.nz, 1, self.nx), dtype=np.float64)], axis=1)
+        w_ym = np.concatenate([np.zeros((self.nz, 1, self.nx), dtype=np.float64), w[:, :-1, :]], axis=1)
         v_zp = np.concatenate([v[1:, :, :], v[-1:, :, :]], axis=0)
         v_zm = np.concatenate([v[:1, :, :], v[:-1, :, :]], axis=0)
-
-        div = (u_xp - u_xm) / (2.0 * DX) + (w_yp - w_ym) / (2.0 * DY) + (v_zp - v_zm) / (2.0 * DZ)
+        div = (u_xp - u_xm) / (2.0 * self.dx) + (w_yp - w_ym) / (2.0 * self.dy) + (v_zp - v_zm) / (2.0 * self.dz)
         div_f = div[fluid]
+
+        # Fase 4.1 + 4.2: divergencia másica conservativa en caras div(rho0 * u) [kg/(m^3*s)]
+        rho_env = env[2, :, 2][None, :, None]
+        ru, rw, rv = rho_env * u, rho_env * w, rho_env * v
+        fl_xp = np.concatenate([fluid[:, :, 1:], np.ones((self.nz, self.ny, 1), dtype=bool)], axis=2)
+        fl_xm = np.concatenate([np.ones((self.nz, self.ny, 1), dtype=bool), fluid[:, :, :-1]], axis=2)
+        fl_yp = np.concatenate([fluid[:, 1:, :], np.zeros((self.nz, 1, self.nx), dtype=bool)], axis=1)
+        fl_ym = np.concatenate([np.zeros((self.nz, 1, self.nx), dtype=bool), fluid[:, :-1, :]], axis=1)
+        fl_zp = np.concatenate([fluid[1:, :, :], np.ones((1, self.ny, self.nx), dtype=bool)], axis=0)
+        fl_zm = np.concatenate([np.ones((1, self.ny, self.nx), dtype=bool), fluid[:-1, :, :]], axis=0)
+
+        ru_xp = np.concatenate([ru[:, :, 1:], ru[:, :, -1:]], axis=2)
+        ru_xm = np.concatenate([ru[:, :, :1], ru[:, :, :-1]], axis=2)
+        rw_yp = np.concatenate([rw[:, 1:, :], np.zeros((self.nz, 1, self.nx), dtype=np.float64)], axis=1)
+        rw_ym = np.concatenate([np.zeros((self.nz, 1, self.nx), dtype=np.float64), rw[:, :-1, :]], axis=1)
+        rv_zp = np.concatenate([rv[1:, :, :], rv[-1:, :, :]], axis=0)
+        rv_zm = np.concatenate([rv[:1, :, :], rv[:-1, :, :]], axis=0)
+
+        fx_p = np.where(fl_xp, 0.5 * (ru + ru_xp), 0.0)
+        fx_m = np.where(fl_xm, 0.5 * (ru + ru_xm), 0.0)
+        fy_p = np.where(fl_yp, 0.5 * (rw + rw_yp), 0.0)
+        fy_m = np.where(fl_ym, 0.5 * (rw + rw_ym), 0.0)
+        fz_p = np.where(fl_zp, 0.5 * (rv + rv_zp), 0.0)
+        fz_m = np.where(fl_zm, 0.5 * (rv + rv_zm), 0.0)
+        mass_div = (fx_p - fx_m) / self.dx + (fy_p - fy_m) / self.dy + (fz_p - fz_m) / self.dz
+        mass_div_f = mass_div[fluid]
+
+        cfl_3d = self.dt_sim * (np.abs(u) / self.dx + np.abs(w) / self.dy + np.abs(v) / self.dz)
+        cfl_max = float(np.max(cfl_3d[fluid])) if n_fluid else 0.0
 
         th_p = thermo[..., 0]
         qv = thermo[..., 1]
@@ -2405,7 +2481,7 @@ class GPUCloudObservatory:
         qi = thermo[..., 3]
         q_tot = qv + qc + qi + qr
 
-        dv = DX * DY * DZ
+        dv = self.dx * self.dy * self.dz
         rho_3d = rho0[None, :, None]
 
         def _water_stats(arr: np.ndarray) -> dict[str, float]:
@@ -2453,10 +2529,10 @@ class GPUCloudObservatory:
 
         # Cobertura (tanto CS_COVER como dominio completo)
         self.update_cover_feedback()
-        split_y = int(3000.0 / DY)
+        split_y = max(2, min(int(3000.0 / self.dy), self.ny - 2))
         q_cond = np.where(fluid, qc + qi, 0.0)
         low_col = np.max(q_cond[:, 1:split_y, :], axis=1) > CLOUD_VISIBLE
-        mid_col = np.max(q_cond[:, split_y:NY - 1, :], axis=1) > CLOUD_VISIBLE
+        mid_col = np.max(q_cond[:, split_y:self.ny - 1, :], axis=1) > CLOUD_VISIBLE
         tot_col = low_col | mid_col
 
         # Fase 2.5: conteo de celdas fluidas que alcanzan los recortes activos y los antiguos (±10 K, ±0.25 m/s^2)
@@ -2488,15 +2564,19 @@ class GPUCloudObservatory:
 
         return {
             "clamps": clamps,
-            "grid": {"nx": NX, "ny": NY, "nz": NZ, "dx_m": DX, "dy_m": DY, "dz_m": DZ, "n_fluid": n_fluid},
+            "grid": {"nx": self.nx, "ny": self.ny, "nz": self.nz, "dx_m": self.dx, "dy_m": self.dy, "dz_m": self.dz, "n_fluid": n_fluid},
             "step_count": int(self.step_count),
             "has_nan": has_nan,
             "max_abs_w_ms": float(np.max(np.abs(w[fluid]))) if n_fluid else 0.0,
             "max_speed_ms": float(np.max(np.sqrt(u[fluid]**2 + w[fluid]**2 + v[fluid]**2))) if n_fluid else 0.0,
+            "cfl_max": cfl_max,
             "divergence": {
                 "l2_s_inv": float(np.linalg.norm(div_f)) if n_fluid else 0.0,
                 "rms_s_inv": float(np.sqrt(np.mean(div_f ** 2))) if n_fluid else 0.0,
                 "max_abs_s_inv": float(np.max(np.abs(div_f))) if n_fluid else 0.0,
+                "mass_l2_kg_m3_s": float(np.linalg.norm(mass_div_f)) if n_fluid else 0.0,
+                "mass_rms_kg_m3_s": float(np.sqrt(np.mean(mass_div_f ** 2))) if n_fluid else 0.0,
+                "mass_max_abs_kg_m3_s": float(np.max(np.abs(mass_div_f))) if n_fluid else 0.0,
             },
             "water": {
                 "qv": _water_stats(qv),
@@ -2508,7 +2588,7 @@ class GPUCloudObservatory:
                     "mean_mm": float(fields["surf_precip_mm"].mean()),
                     "max_mm": float(fields["surf_precip_mm"].max()),
                     "min_mm": float(fields["surf_precip_mm"].min()),
-                    "total_mass_kg": float(np.sum(fields["surf_precip_mm"].astype(np.float64)) * DX * DZ),
+                    "total_mass_kg": float(np.sum(fields["surf_precip_mm"].astype(np.float64)) * self.dx * self.dz),
                 },
             },
             "coverage": {
