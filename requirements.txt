@@ -1,0 +1,12 @@
+# Core 3D GPU simulator (Sim_nubes.py)
+numpy>=1.26.0
+moderngl>=5.10.0
+pygame-ce>=2.5.0
+
+# Real-world GIS & satellite data pipeline (cuenca_data_pipeline.py)
+scipy>=1.11.0
+requests>=2.31.0
+pyproj>=3.6.0
+rasterio>=1.3.9
+h5py>=3.10.0
+matplotlib>=3.8.0
