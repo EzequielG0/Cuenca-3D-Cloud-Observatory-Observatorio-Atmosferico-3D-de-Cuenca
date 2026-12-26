@@ -653,6 +653,176 @@ class GPUCloudObservatory(ObservatoryRenderMixin):
         surf_precip_mm = np.frombuffer(self.t_surf_precip.read(), dtype=np.float32).reshape(self.nz, self.nx)
         return {"vel": vel, "thermo": thermo, "precip": precip, "env": env, "surf_precip_mm": surf_precip_mm}
 
+
+    def measure_moisture_budget(self, sun_up: float = 0.5, dt: float | None = None) -> dict:
+        """Mide por nivel vertical y por término cuánta agua [g/kg por paso] añade o quita:
+        advección, difusión, microfísica/evaporación, nudging ambiental (rh_env),
+        patrones 2D, máscara GOES-19 y controlador de cobertura (uBias).
+
+        No altera el estado vivo del solver (restaura t_surf_precip y no conmuta índices).
+        """
+        dt_step = float(self.dt_sim if dt is None else dt)
+        f0 = self.read_fields_3d()
+        th0_arr = f0["thermo"].astype(np.float64)
+        qr0_arr = f0["precip"].astype(np.float64)
+        surf_backup = f0["surf_precip_mm"].copy()
+
+        # Máscara de celdas fluidas (NZ, NY, NX)
+        th_h, th_w = self.terrain_h.shape
+        gx = (np.arange(self.nx) + 0.5) / self.nx - 0.5
+        gz = (np.arange(self.nz) + 0.5) / self.nz - 0.5
+        u_idx = np.clip((gx[None, :] * LX) / TERRAIN_SPAN + 0.5, 0.001, 0.999) * (th_w - 1)
+        v_idx = np.clip((gz[:, None] * LZ) / TERRAIN_SPAN + 0.5, 0.001, 0.999) * (th_h - 1)
+        h_col = self.terrain_h[v_idx.astype(int), u_idx.astype(int)]
+        yc = (np.arange(self.ny) + 0.5) * self.dy
+        fluid = yc[None, :, None] >= h_col[:, None, :]
+
+        def _level_mean_gkg(arr3d: np.ndarray) -> np.ndarray:
+            out = np.zeros(self.ny, dtype=np.float64)
+            for j in range(self.ny):
+                m = fluid[:, j, :]
+                if m.any():
+                    out[j] = float(np.mean(arr3d[:, j, :][m])) * 1000.0
+            return out
+
+        qt0 = th0_arr[..., 1] + th0_arr[..., 2] + th0_arr[..., 3]
+
+        # 1. Advección + sedimentación hacia buffers alternos (sin modificar vi/ti/ri)
+        vn, tn, rn = 1 - self.vi, 1 - self.ti, 1 - self.ri
+        self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2)
+        self.t_terrain.use(3); self.t_env.use(4)
+        set_uniforms(self.cs_adv_fwd, {
+            "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uTerrainTex": 3, "uEnvTex": 4,
+            "uDt": dt_step, "uSedimentEnable": 1 if self.sedimentation_enabled else 0,
+        })
+        self.vel_star.bind_to_image(0, read=False, write=True)
+        self.thermo_star.bind_to_image(1, read=False, write=True)
+        self.precip[rn].bind_to_image(2, read=False, write=True)
+        self.t_surf_precip.bind_to_image(3, read=True, write=True)
+        self._run_fine(self.cs_adv_fwd)
+
+        self.vel[self.vi].use(0); self.vel_star.use(1); self.thermo[self.ti].use(2)
+        self.thermo_star.use(3); self.t_terrain.use(4)
+        set_uniforms(self.cs_adv_mc, {
+            "uVelOrig": 0, "uVelStar": 1, "uThermoOrig": 2, "uThermoStar": 3, "uTerrainTex": 4, "uDt": dt_step,
+        })
+        self.vel[vn].bind_to_image(0, read=False, write=True)
+        self.thermo[tn].bind_to_image(1, read=False, write=True)
+        self._run_fine(self.cs_adv_mc)
+        self.ctx.finish()
+
+        # Restaurar t_surf_precip inmediatamente
+        self.t_surf_precip.write(surf_backup.tobytes())
+
+        th_adv = np.frombuffer(self.thermo[tn].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx, 4).astype(np.float64)
+        qr_adv = np.frombuffer(self.precip[rn].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx).astype(np.float64)
+        qt_adv = th_adv[..., 1] + th_adv[..., 2] + th_adv[..., 3]
+
+        adv_qt_lvl = _level_mean_gkg(qt_adv - qt0)
+        adv_qr_lvl = _level_mean_gkg(qr_adv - qr0_arr)
+
+        # 2. Evaluar cs_forces desde el estado post-advección (vn, tn, rn) escribiendo en vel_star / thermo_star / precip_tmp
+        # Guardamos copia de thermo[ti] y precip[ri] para poder usarlos como salida temporal y restaurar al final
+        vel_orig_bytes = self.vel[self.vi].read()
+        th_orig_bytes = self.thermo[self.ti].read()
+        qr_orig_bytes = self.precip[self.ri].read()
+
+        p_boost = min(self.atmos.precip_mm * 1.4, 1.0) if self.atmos.precip_mm > 0.02 else 0.0
+        base_u = {
+            "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uEnvTex": 3, "uTerrainTex": 4,
+            "uPatternTex": 5, "uGoesTex": 6,
+            "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer,
+            "uShiftLow": tuple(self.shift_low), "uShiftMid": tuple(self.shift_mid),
+            "uBias": (0.0, 0.0), "uPhase": self.phase,
+            "uSunUp": float(sun_up), "uPrecipBoost": float(p_boost),
+            "uLift": float(self.lift),
+            "uUseGoes": 0,
+            "uForcingEnable": 1 if self.forcing_enabled else 0,
+            "uNudgeEnable": 0,
+            "uSpongeEnable": 1 if self.sponge_enabled else 0,
+            "uMicroEnable": 0,
+            "uThetaRelaxRate": float(1.0 / self.tau_theta_relax) if (self.damping_enabled and self.tau_theta_relax and self.tau_theta_relax > 0.0) else 0.0,
+            "uWDampRate": float(1.0 / self.tau_w_damp) if (self.damping_enabled and self.tau_w_damp and self.tau_w_damp > 0.0) else 0.0,
+            "uNuVel": float(self.nu_vel_m2s) if self.damping_enabled else 0.0,
+            "uKappaTh": 0.0,
+            "uOroBlendEnable": 1 if self.orographic_blend_enabled else 0,
+            "uDt": dt_step,
+        }
+
+        def _eval_forces(overrides: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            self.vel[vn].use(0); self.thermo[tn].use(1); self.precip[rn].use(2)
+            self.t_env.use(3); self.t_terrain.use(4); self.t_pattern.use(5); self.t_goes.use(6)
+            u = dict(base_u)
+            u.update(overrides)
+            set_uniforms(self.cs_forces, u)
+            self.vel[self.vi].bind_to_image(0, read=False, write=True)
+            self.thermo[self.ti].bind_to_image(1, read=False, write=True)
+            self.precip[self.ri].bind_to_image(2, read=False, write=True)
+            self._run_fine(self.cs_forces)
+            self.ctx.finish()
+            th_o = np.frombuffer(self.thermo[self.ti].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx, 4).astype(np.float64)
+            qr_o = np.frombuffer(self.precip[self.ri].read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx).astype(np.float64)
+            return th_o[..., 1], th_o[..., 1] + th_o[..., 2] + th_o[..., 3], qr_o
+
+        try:
+            kappa_eff = float(self.kappa_th_m2s) if self.damping_enabled else 0.0
+            nudge_on = 1 if (self.forcing_enabled and self.nudge_enabled) else 0
+            goes_on = 1 if (self.forcing_enabled and self.nudge_enabled and self.use_goes) else 0
+
+            _, qt_base, _ = _eval_forces({"uKappaTh": 0.0, "uMicroEnable": 0, "uNudgeEnable": 0})
+            qv_diff, qt_diff, qr_diff = _eval_forces({"uKappaTh": kappa_eff, "uMicroEnable": 0, "uNudgeEnable": 0})
+            qv_mic, qt_mic, qr_mic = _eval_forces({
+                "uKappaTh": kappa_eff, "uMicroEnable": 1 if self.microphysics_enabled else 0, "uNudgeEnable": 0,
+            })
+
+            no_low = (self.low_layer[0], self.low_layer[1], 0.0, 4.0)
+            no_mid = (self.mid_layer[0], self.mid_layer[1], 0.0, 4.0)
+            _, qt_env, _ = _eval_forces({
+                "uKappaTh": kappa_eff, "uMicroEnable": 1 if self.microphysics_enabled else 0,
+                "uNudgeEnable": nudge_on, "uUseGoes": 0,
+                "uLowLayer": no_low, "uMidLayer": no_mid, "uBias": (0.0, 0.0),
+            })
+            _, qt_pat, _ = _eval_forces({
+                "uKappaTh": kappa_eff, "uMicroEnable": 1 if self.microphysics_enabled else 0,
+                "uNudgeEnable": nudge_on, "uUseGoes": 0,
+                "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uBias": (0.0, 0.0),
+            })
+            _, qt_goes, _ = _eval_forces({
+                "uKappaTh": kappa_eff, "uMicroEnable": 1 if self.microphysics_enabled else 0,
+                "uNudgeEnable": nudge_on, "uUseGoes": goes_on,
+                "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uBias": (0.0, 0.0),
+            })
+            _, qt_full, _ = _eval_forces({
+                "uKappaTh": kappa_eff, "uMicroEnable": 1 if self.microphysics_enabled else 0,
+                "uNudgeEnable": nudge_on, "uUseGoes": goes_on,
+                "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uBias": (self.bias[0], self.bias[1]),
+            })
+        finally:
+            self.vel[self.vi].write(vel_orig_bytes)
+            self.thermo[self.ti].write(th_orig_bytes)
+            self.precip[self.ri].write(qr_orig_bytes)
+
+        terms = {
+            "advection_qt_gkg": adv_qt_lvl.tolist(),
+            "advection_qr_gkg": adv_qr_lvl.tolist(),
+            "diffusion_qt_gkg": _level_mean_gkg(qt_diff - qt_base).tolist(),
+            "micro_evap_net_qt_gkg": _level_mean_gkg(qt_mic - qt_diff).tolist(),
+            "micro_qv_change_gkg": _level_mean_gkg(qv_mic - qv_diff).tolist(),
+            "micro_qr_prod_gkg": _level_mean_gkg(qr_mic - qr_diff).tolist(),
+            "nudge_env_gkg": _level_mean_gkg(qt_env - qt_mic).tolist(),
+            "nudge_patterns_gkg": _level_mean_gkg(qt_pat - qt_env).tolist(),
+            "nudge_goes_mask_gkg": _level_mean_gkg(qt_goes - qt_pat).tolist(),
+            "nudge_cover_ctrl_gkg": _level_mean_gkg(qt_full - qt_goes).tolist(),
+            "total_step_qt_gkg": (adv_qt_lvl + _level_mean_gkg(qt_full - qt_adv)).tolist(),
+        }
+        totals = {k: float(np.mean(v)) for k, v in terms.items()}
+        return {
+            "dt_s": dt_step,
+            "z_m": yc.tolist(),
+            "per_level": terms,
+            "domain_mean_gkg_per_step": totals,
+        }
+
     def compute_diagnostics(self) -> dict:
         """Calcula métricas físicas de línea base sin alterar el estado del solver."""
         fields = self.read_fields_3d()
