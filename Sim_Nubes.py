@@ -509,6 +509,17 @@ vec3 worldPosToUVW(vec3 posM) {
     vec3 hc = 0.5 / vec3(GRID);
     return clamp(posM / DOMAIN, hc, 1.0 - hc);
 }
+float terrainAtWorldXZ(vec2 posXZ, sampler2D terrainTex) {
+    vec2 wXZ = posXZ - 0.5 * DOMAIN.xz;
+    vec2 uv = clamp(wXZ / TERRAIN_SPAN + 0.5, vec2(0.001), vec2(0.999));
+    return textureLod(terrainTex, uv, 0.0).r;
+}
+vec3 clampToFluidPos(vec3 posM, sampler2D terrainTex) {
+    vec3 p = clamp(posM, 0.5 * CELL, DOMAIN - 0.5 * CELL);
+    float hMin = terrainAtWorldXZ(p.xz, terrainTex) + 0.5 * CELL.y;
+    p.y = max(p.y, min(hMin, DOMAIN.y - 0.5 * CELL.y));
+    return p;
+}
 """
 
 CS_INIT = CS_COMMON + """
@@ -587,11 +598,13 @@ void main() {
 
 CS_ADVECT_FWD = CS_COMMON + """
 uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
-uniform sampler2D uTerrainTex;
+uniform sampler2D uTerrainTex, uEnvTex;
 uniform float uDt;
+uniform int uSedimentEnable;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelStar;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoStar;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
+layout(r32f,    binding = 3) uniform image2D uSurfPrecipIO;
 
 void main() {
     ivec3 gid = ivec3(gl_GlobalInvocationID);
@@ -605,15 +618,33 @@ void main() {
     }
     vec3 pos = (vec3(gid) + 0.5) * CELL;
     vec3 v0 = texelFetch(uVelIn, gid, 0).xyz;
-    vec3 vMid = textureLod(uVelIn, worldPosToUVW(pos - 0.5 * uDt * v0), 0.0).xyz;
-    vec3 uvwPrev = worldPosToUVW(pos - uDt * vMid);
+    vec3 midPos = clampToFluidPos(pos - 0.5 * uDt * v0, uTerrainTex);
+    vec3 vMid = textureLod(uVelIn, worldPosToUVW(midPos), 0.0).xyz;
+    vec3 prevPos = clampToFluidPos(pos - uDt * vMid, uTerrainTex);
+    vec3 uvwPrev = worldPosToUVW(prevPos);
     vec3 velS = textureLod(uVelIn, uvwPrev, 0.0).xyz;
     vec4 thS = textureLod(uThermoIn, uvwPrev, 0.0);
 
-    vec3 icePrev = pos - uDt * (vMid - vec3(0.0, ICE_FALL, 0.0));
-    float qiS = (icePrev.y >= DOMAIN.y) ? 0.0 : textureLod(uThermoIn, worldPosToUVW(icePrev), 0.0).w;
-    vec3 rainPrev = pos - uDt * (vMid - vec3(0.0, RAIN_FALL, 0.0));
-    float qrOut = (rainPrev.y >= DOMAIN.y) ? 0.0 : textureLod(uPrecipIn, worldPosToUVW(rainPrev), 0.0).r;
+    float iceFall = (uSedimentEnable == 1) ? ICE_FALL : 0.0;
+    float rainFall = (uSedimentEnable == 1) ? RAIN_FALL : 0.0;
+
+    // Fase 3.4: acumular lluvia que sale por la primera celda fluida sobre el suelo en campo 2D [mm == kg/m^2]
+    bool nearG = !isFluidCell(gid - ivec3(0, 1, 0), GRID, CELL, uTerrainTex);
+    if (nearG && rainFall > 0.0) {
+        float qrHere = max(texelFetch(uPrecipIn, gid, 0).r, 0.0);
+        float vDown = max(rainFall - v0.y, 0.0);
+        if (qrHere > 0.0 && vDown > 0.0) {
+            float rho0 = texelFetch(uEnvTex, ivec2(gid.y, 2), 0).z;
+            float dMm = rho0 * qrHere * min(vDown * uDt, CELL.y);
+            float prevMm = imageLoad(uSurfPrecipIO, ivec2(gid.x, gid.z)).r;
+            imageStore(uSurfPrecipIO, ivec2(gid.x, gid.z), vec4(prevMm + dMm, 0.0, 0.0, 0.0));
+        }
+    }
+
+    vec3 icePrev = pos - uDt * (vMid - vec3(0.0, iceFall, 0.0));
+    float qiS = (icePrev.y >= DOMAIN.y) ? 0.0 : textureLod(uThermoIn, worldPosToUVW(clampToFluidPos(icePrev, uTerrainTex)), 0.0).w;
+    vec3 rainPrev = pos - uDt * (vMid - vec3(0.0, rainFall, 0.0));
+    float qrOut = (rainPrev.y >= DOMAIN.y) ? 0.0 : textureLod(uPrecipIn, worldPosToUVW(clampToFluidPos(rainPrev, uTerrainTex)), 0.0).r;
 
     imageStore(uVelStar, gid, vec4(velS, 0.0));
     imageStore(uThermoStar, gid, vec4(thS.x, max(thS.y, 0.0), max(thS.z, 0.0), max(qiS, 0.0)));
@@ -639,9 +670,10 @@ void main() {
     }
     vec3 pos = (vec3(gid) + 0.5) * CELL;
     vec3 v0 = texelFetch(uVelOrig, gid, 0).xyz;
-    vec3 vMid = textureLod(uVelOrig, worldPosToUVW(pos - 0.5 * uDt * v0), 0.0).xyz;
-    vec3 prevPos = pos - uDt * vMid;
-    vec3 uvwFwd = worldPosToUVW(pos + uDt * v0);
+    vec3 midPos = clampToFluidPos(pos - 0.5 * uDt * v0, uTerrainTex);
+    vec3 vMid = textureLod(uVelOrig, worldPosToUVW(midPos), 0.0).xyz;
+    vec3 prevPos = clampToFluidPos(pos - uDt * vMid, uTerrainTex);
+    vec3 uvwFwd = worldPosToUVW(clampToFluidPos(pos + uDt * v0, uTerrainTex));
 
     vec3 velStar = texelFetch(uVelStar, gid, 0).xyz;
     vec3 velMC = velStar + 0.5 * (v0 - textureLod(uVelStar, uvwFwd, 0.0).xyz);
@@ -651,18 +683,21 @@ void main() {
 
     ivec3 c0 = ivec3(floor(clamp(prevPos / CELL - 0.5, vec3(0.0), vec3(GRID - 2))));
     vec3 vMin = vec3(1e9), vMax = vec3(-1e9), tMin = vec3(1e9), tMax = vec3(-1e9);
+    int flCnt = 0;
     for (int dz = 0; dz <= 1; ++dz)
         for (int dy = 0; dy <= 1; ++dy)
             for (int dx = 0; dx <= 1; ++dx) {
                 ivec3 nb = c0 + ivec3(dx, dy, dz);
+                if (!isFluidCell(nb, GRID, CELL, uTerrainTex)) continue;
                 vec3 vn = texelFetch(uVelOrig, nb, 0).xyz;
                 vec3 tn = texelFetch(uThermoOrig, nb, 0).xyz;
                 vMin = min(vMin, vn); vMax = max(vMax, vn);
                 tMin = min(tMin, tn); tMax = max(tMax, tn);
+                flCnt++;
             }
 
-    vec3 velF = clamp(velMC, vMin, vMax);
-    vec3 th3F = clamp(thMC, tMin, tMax);
+    vec3 velF = (flCnt > 0) ? clamp(velMC, vMin, vMax) : velStar;
+    vec3 th3F = (flCnt > 0) ? clamp(thMC, tMin, tMax) : thStar.xyz;
     vec4 thF = vec4(th3F.x, max(th3F.y, 0.0), max(th3F.z, 0.0), max(thStar.w, 0.0));
     if (gid.x <= 1 || gid.x >= GRID.x - 2 || gid.z <= 1 || gid.z >= GRID.z - 2) {
         velF = velStar; thF = thStar;
@@ -814,13 +849,14 @@ vec3 lapVel(ivec3 g, vec3 vc) {
            + texelFetch(uVelIn, clamp(g-ivec3(0,0,1), ivec3(0), GRID-1), 0).xyz;
     return s - 6.0 * vc;
 }
+vec4 thNb(ivec3 nb, vec4 tc) {
+    return isFluidCell(nb, GRID, CELL, uTerrainTex) ? texelFetch(uThermoIn, nb, 0) : tc;
+}
 vec4 lapTh(ivec3 g, vec4 tc) {
-    vec4 s = texelFetch(uThermoIn, clamp(g+ivec3(1,0,0), ivec3(0), GRID-1), 0)
-           + texelFetch(uThermoIn, clamp(g-ivec3(1,0,0), ivec3(0), GRID-1), 0)
-           + texelFetch(uThermoIn, clamp(g+ivec3(0,1,0), ivec3(0), GRID-1), 0)
-           + texelFetch(uThermoIn, clamp(g-ivec3(0,1,0), ivec3(0), GRID-1), 0)
-           + texelFetch(uThermoIn, clamp(g+ivec3(0,0,1), ivec3(0), GRID-1), 0)
-           + texelFetch(uThermoIn, clamp(g-ivec3(0,0,1), ivec3(0), GRID-1), 0);
+    // Fase 3.5: condición de Neumann homogénea (flujo cero) en celdas sólidas y bordes del dominio
+    vec4 s = thNb(g+ivec3(1,0,0), tc) + thNb(g-ivec3(1,0,0), tc)
+           + thNb(g+ivec3(0,1,0), tc) + thNb(g-ivec3(0,1,0), tc)
+           + thNb(g+ivec3(0,0,1), tc) + thNb(g-ivec3(0,0,1), tc);
     return s - 6.0 * tc;
 }
 
@@ -1957,6 +1993,8 @@ class GPUCloudObservatory:
         self.t_env = ctx.texture((NY, 3), 4, dtype="f4")
         self.t_probe = ctx.texture((NY, 2), 4, dtype="f4")
         self.t_cover = ctx.texture((16, 16), 4, dtype="f4")
+        self.t_surf_precip = ctx.texture((NX, NZ), 1, dtype="f4")
+        self.t_surf_precip.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self.t_dummy_hud = ctx.texture((1, 1), 4, bytes(4))
         for t in (self.t_env, self.t_probe, self.t_cover):
             t.filter = (moderngl.NEAREST, moderngl.NEAREST)
@@ -2031,6 +2069,7 @@ class GPUCloudObservatory:
         self.damping_enabled = True
         self.sponge_enabled = True
         self.microphysics_enabled = True
+        self.sedimentation_enabled = True
         self.tau_theta_relax: float | None = TAU_THETA_RELAX
         self.tau_w_damp: float | None = TAU_W_DAMP
         self.diff_vel = DIFF_VEL
@@ -2131,8 +2170,13 @@ class GPUCloudObservatory:
         self.precip[self.ri].bind_to_image(2, read=False, write=True)
         self.pres.bind_to_image(3, read=False, write=True)
         self._run_fine(self.cs_init)
+        self.reset_surface_precip()
         for _ in range(2):
             self._project_and_pack()
+
+    def reset_surface_precip(self) -> None:
+        """Reinicia el campo 2D de precipitación acumulada en superficie [mm] a cero."""
+        self.t_surf_precip.write(np.zeros((NZ, NX), dtype=np.float32).tobytes())
 
     def _rbgs_pass(self, pres_tex, rhs_tex, grid_dim, cell_dim, iters: int, coarse: bool) -> None:
         rhs_tex.use(0); self.t_terrain.use(1)
@@ -2170,11 +2214,16 @@ class GPUCloudObservatory:
         dt_step = float(self.dt_sim if dt is None else dt)
 
         rn = 1 - self.ri
-        self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2); self.t_terrain.use(3)
-        set_uniforms(self.cs_adv_fwd, {"uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uTerrainTex": 3, "uDt": dt_step})
+        self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2)
+        self.t_terrain.use(3); self.t_env.use(4)
+        set_uniforms(self.cs_adv_fwd, {
+            "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uTerrainTex": 3, "uEnvTex": 4,
+            "uDt": dt_step, "uSedimentEnable": 1 if self.sedimentation_enabled else 0,
+        })
         self.vel_star.bind_to_image(0, read=False, write=True)
         self.thermo_star.bind_to_image(1, read=False, write=True)
         self.precip[rn].bind_to_image(2, read=False, write=True)
+        self.t_surf_precip.bind_to_image(3, read=True, write=True)
         self._run_fine(self.cs_adv_fwd)
         self.ri = rn
 
@@ -2312,7 +2361,8 @@ class GPUCloudObservatory:
         thermo = np.frombuffer(self.thermo[self.ti].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
         precip = np.frombuffer(self.precip[self.ri].read(), dtype=np.float32).reshape(NZ, NY, NX)
         env = np.frombuffer(self.t_env.read(), dtype=np.float32).reshape(3, NY, 4)
-        return {"vel": vel, "thermo": thermo, "precip": precip, "env": env}
+        surf_precip_mm = np.frombuffer(self.t_surf_precip.read(), dtype=np.float32).reshape(NZ, NX)
+        return {"vel": vel, "thermo": thermo, "precip": precip, "env": env, "surf_precip_mm": surf_precip_mm}
 
     def compute_diagnostics(self) -> dict:
         """Calcula métricas físicas de línea base sin alterar el estado del solver."""
@@ -2454,6 +2504,12 @@ class GPUCloudObservatory:
                 "qi": _water_stats(qi),
                 "qr": _water_stats(qr),
                 "total": _water_stats(q_tot),
+                "surface_precip": {
+                    "mean_mm": float(fields["surf_precip_mm"].mean()),
+                    "max_mm": float(fields["surf_precip_mm"].max()),
+                    "min_mm": float(fields["surf_precip_mm"].min()),
+                    "total_mass_kg": float(np.sum(fields["surf_precip_mm"].astype(np.float64)) * DX * DZ),
+                },
             },
             "coverage": {
                 "sim_cover_low": float(self.sim_cover[0]),
