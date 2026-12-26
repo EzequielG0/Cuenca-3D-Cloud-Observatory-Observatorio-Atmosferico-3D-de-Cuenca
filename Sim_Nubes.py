@@ -83,7 +83,17 @@ LS = LV + LF
 EPS_GAS = RD / RV
 
 VORT_EPS = 0.008
-TAU_WIND, TAU_Q, TAU_THETA, TAU_W = 260.0, 300.0, 700.0, 160.0
+# Fase 5.1: modos explícitos de simulación y sus etiquetas de procedencia
+SIM_MODES = ("free", "assimilation", "artistic")
+SIM_MODE_LABELS = {
+    "free": "LIBRE (Modelado)",
+    "assimilation": "ASIMILACIÓN (Obs+GOES)",
+    "artistic": "ARTÍSTICO (Manual)",
+}
+# Fase 5.2 + 5.6: tiempos de relajación de asimilación (TAU_THETA y TAU_W eliminados por no tener uso)
+# TAU_WIND [s]: nudging horizontal hacia perfil Open-Meteo (solo en modos asimilación/artístico)
+# TAU_Q [s]: nudging de humedad total hacia objetivo GOES/patrón (solo en modos asimilación/artístico)
+TAU_WIND, TAU_Q = 260.0, 300.0
 # Fase 2: relajación térmica interior separada de la esponja (s; >3x periodo BV típico ~550 s; rango [600, inf])
 TAU_THETA_RELAX = 1800.0
 # Amortiguamiento vertical y viscosidad/difusividad física de subescala (Fase 4.5)
@@ -464,7 +474,7 @@ GLSL_DEFINES = {
     "VORT_EPS": f"{VORT_EPS:.5f}", "TAU_WIND": f"{TAU_WIND:.2f}", "TAU_Q": f"{TAU_Q:.2f}",
     "THETA_P_CLAMP": f"{THETA_P_CLAMP:.2f}", "BUOY_CLAMP": f"{BUOY_CLAMP:.3f}",
     "UV_CLAMP": f"{UV_CLAMP:.2f}", "W_CLAMP": f"{W_CLAMP:.2f}",
-    "TAU_THETA": f"{TAU_THETA:.2f}", "TAU_W": f"{TAU_W:.2f}", "NUDGE_AMP": f"{NUDGE_AMP:.4f}",
+    "NUDGE_AMP": f"{NUDGE_AMP:.4f}",
     "Q_AUTO": f"{Q_AUTO:.7f}", "K_AUTO": f"{K_AUTO:.6f}",
     "K_FREEZE": f"{K_FREEZE:.6f}", "K_DEP": f"{K_DEP:.6f}", "K_MELT": f"{K_MELT:.6f}",
     "K_ACC_C": f"{K_ACC_C:.4f}", "K_ACC_I": f"{K_ACC_I:.4f}", "K_EVAP_R": f"{K_EVAP_R:.7f}",
@@ -538,7 +548,7 @@ CS_INIT = CS_COMMON + """
 uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
 uniform vec4 uLowLayer, uMidLayer;
 uniform float uCapeNorm;
-uniform int uForcingEnable;
+uniform int uForcingEnable, uNudgeEnable, uUseGoes;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
@@ -554,9 +564,15 @@ void main() {
     float U = env1.x, W = env1.y, rh = env1.z;
     float qv0_base = env2.y;
     bool fluid = isFluidCell(gid, GRID, CELL, uTerrainTex);
-    if (uForcingEnable == 0) {
+    // Fase 5.1 + 5.4: sin nudging (modo libre o pruebas idealizadas), el perfil inicial
+    // conserva su humedad real sin recortes y las capas saturadas (rh >= 1.0) forman nube por sí mismas.
+    if (uForcingEnable == 0 || uNudgeEnable == 0) {
+        float qtFree = max(rh * qvs0, 0.0);
+        float qvFree = min(qtFree, qvs0);
+        float qCondFree = fluid ? max(qtFree - qvs0, 0.0) : 0.0;
+        float iceFree = sstep(-4.0, -24.0, th0 * exner - 273.15);
         imageStore(uVelOut, gid, fluid ? vec4(U, 0.0, W, 0.0) : vec4(0.0));
-        imageStore(uThermoOut, gid, vec4(0.0, qv0_base, 0.0, 0.0));
+        imageStore(uThermoOut, gid, vec4(0.0, qvFree, qCondFree * (1.0 - iceFree), qCondFree * iceFree));
         imageStore(uPrecipOut, gid, vec4(0.0));
         imageStore(uPresOut, gid, vec4(0.0));
         return;
@@ -566,15 +582,16 @@ void main() {
     vec4 goes = textureLod(uGoesTex, cellToGISUV(gid.xz, GRID.xz), 0.0);
     float yc = (float(gid.y) + 0.5) * CELL.y;
 
-    if (goes.r < 0.25) {
+    // Fase 5.2: máscara satelital GOES-19 (solo en modo asimilación con uUseGoes==1)
+    if (uUseGoes == 1 && goes.r < 0.25) {
         rh = min(rh, 0.80);
-    } else if (goes.g > 0.35 && goes.b > 450.0) {
+    } else if (uUseGoes == 1 && goes.g > 0.35 && goes.b > 450.0) {
         float base = clamp(min(uLowLayer.x, goes.b - 550.0), 550.0, 2200.0);
         float top = clamp(goes.b + 160.0 * pat.r, base + 380.0, DOMAIN.y - 350.0);
         float win = sstep(base - 180.0, base + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 200.0, yc));
         rh = mix(rh, max(rh, 1.0 + NUDGE_AMP * (0.45 + 0.75 * goes.a + 0.35 * pat.r)), win);
     } else {
-        float satB = 0.25 * goes.a;
+        float satB = (uUseGoes == 1) ? (0.25 * goes.a) : 0.0;
         if (uLowLayer.z > 0.02) {
             float exc = (pat.r + satB) - uLowLayer.w;
             float top = uLowLayer.x + uLowLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
@@ -845,9 +862,9 @@ uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
 uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
 uniform vec4 uLowLayer, uMidLayer;
 uniform vec2 uShiftLow, uShiftMid, uBias;
-uniform float uPhase, uSunUp, uPrecipBoost, uLift, uCapeNorm;
+uniform float uPhase, uSunUp, uPrecipBoost, uLift;
 uniform float uThetaRelaxRate, uWDampRate, uNuVel, uKappaTh, uDt;
-uniform int uUseGoes, uForcingEnable, uSpongeEnable, uMicroEnable, uOroBlendEnable;
+uniform int uUseGoes, uForcingEnable, uNudgeEnable, uSpongeEnable, uMicroEnable, uOroBlendEnable;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
@@ -930,14 +947,22 @@ void main() {
     vec2 uv = (vec2(gid.xz) + 0.5) / vec2(GRID.xz);
     vec2 gisUV = cellToGISUV(gid.xz, GRID.xz);
 
-    if (uForcingEnable == 1) {
-        if (nearG) {
-            float heatW = textureLod(uTerrainTex, gisUV, 0.0).a;
-            float hp = 0.75 + 0.50 * clamp(textureLod(uPatternTex, uv * 2.0, 0.0).g, -1.0, 1.0);
-            float solarTerm = max(uSunUp, 0.0) * heatW - 0.03 * (1.0 - clamp(uSunUp * 4.0, 0.0, 1.0));
-            th_p += uDt * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
-        }
+    // Fase 5.1: calentamiento superficial solar activo en modo libre, asimilación y artístico
+    // (desactivable mediante uForcingEnable == 0 para pruebas idealizadas)
+    if (uForcingEnable == 1 && nearG) {
+        float heatW = textureLod(uTerrainTex, gisUV, 0.0).a;
+        float hp = (uNudgeEnable == 1)
+            ? (0.75 + 0.50 * clamp(textureLod(uPatternTex, uv * 2.0, 0.0).g, -1.0, 1.0))
+            : 1.0;
+        float solarTerm = max(uSunUp, 0.0) * heatW - 0.03 * (1.0 - clamp(uSunUp * 4.0, 0.0, 1.0));
+        th_p += uDt * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
+    }
 
+    // Fase 5.1 + 5.2: bloque de asimilación/forzamiento (desactivado en modo LIBRE):
+    //   (1) Máscara GOES-19 (uGoesTex), (2) Patrones procedurales 2D (uPatternTex),
+    //   (3) Controlador integral de cobertura (uBias de CS_COVER),
+    //   (4) Nudging de humedad total (TAU_Q) y viento horizontal interior (TAU_WIND).
+    if (uForcingEnable == 1 && uNudgeEnable == 1) {
         float c = cos(uPhase), s = sin(uPhase), rh_tgt = rh_env;
         vec4 goes = textureLod(uGoesTex, gisUV, 0.0);
         if (uUseGoes == 1 && goes.r < 0.25) {
@@ -996,6 +1021,10 @@ void main() {
         float wRel = mix(windW * (uDt / TAU_WIND), 0.45, latSp);
         vel.x += (U_tgt - vel.x) * wRel;
         vel.z += (W_tgt - vel.z) * wRel;
+    } else if (uForcingEnable == 1 && latSp > 0.0) {
+        // En modo LIBRE, solo la esponja lateral (borde externo) relaja el viento de entrada
+        vel.x += (U_tgt - vel.x) * (0.35 * latSp);
+        vel.z += (W_tgt - vel.z) * (0.35 * latSp);
     }
 
     // Fase 2.4: relajación térmica interior separada de la capa esponja
@@ -2175,8 +2204,12 @@ class GPUCloudObservatory:
         self.bias = [0.0, 0.0]
         self.sim_cover = (atmos.low, atmos.mid)
         self.upper_wind_dir = (1.0, 0.0)
+        self.sim_mode = "assimilation"
         self.use_goes = True
+        self.nudge_enabled = True
+        self.cover_feedback_enabled = True
         self.forcing_enabled = True
+        self.layer_derivation: dict[str, str] = {}
         self.damping_enabled = True
         self.sponge_enabled = True
         self.microphysics_enabled = True
@@ -2206,6 +2239,30 @@ class GPUCloudObservatory:
         v = np.clip(z_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (th_h - 1)
         return float(self.terrain_h[int(v), int(u)])
 
+    def set_mode(self, mode: str, reinit: bool = False) -> None:
+        """Cambia explícitamente el modo físico: 'free' (libre), 'assimilation' o 'artistic'."""
+        if mode not in SIM_MODES:
+            raise ValueError(f"Modo inválido '{mode}'. Válidos: {SIM_MODES}")
+        self.sim_mode = mode
+        if mode == "free":
+            self.forcing_enabled = True
+            self.nudge_enabled = False
+            self.use_goes = False
+            self.cover_feedback_enabled = False
+            self.bias = [0.0, 0.0]
+        elif mode == "assimilation":
+            self.forcing_enabled = True
+            self.nudge_enabled = True
+            self.use_goes = True
+            self.cover_feedback_enabled = True
+        elif mode == "artistic":
+            self.forcing_enabled = True
+            self.nudge_enabled = True
+            self.use_goes = False
+            self.cover_feedback_enabled = True
+        if reinit:
+            self._init_fields_gpu()
+
     def set_atmos(self, a: AtmosDataset, reinit: bool = False) -> None:
         self.atmos = a
         y = (np.arange(self.ny, dtype=np.float64) + 0.5) * self.dy
@@ -2215,7 +2272,9 @@ class GPUCloudObservatory:
         exner = np.power(p0 / 1000.0, RD / CP)
         th0 = T0 / exner
         qvs0 = qsat_water_np(T0, p0)
-        rh_env = np.clip(np.interp(y, a.z_agl, a.rh_pct) / 100.0, 0.10, 0.93)
+        # Fase 5.3 + 5.4: eliminar recortes artificiales de HR (0.93 y 0.81) para permitir
+        # que capas saturadas (RH >= 100%) del perfil formen nubes por sí mismas.
+        rh_profile = np.clip(np.interp(y, a.z_agl, a.rh_pct) / 100.0, 0.0, 1.05)
 
         self.U_prof = np.interp(y, a.z_agl, a.u_east)
         self.W_prof = np.interp(y, a.z_agl, a.w_south)
@@ -2232,11 +2291,39 @@ class GPUCloudObservatory:
         wind_weight = 0.15 + 0.85 * smoothstep_np(0.0, h_ref + 300.0, y)
         self.cape_norm = float(np.clip(a.cape / 1500.0, 0.0, 1.2))
 
-        base_low = float(np.clip(a.lcl_m, 750.0, 1950.0))
-        thick_low = 520.0 + 580.0 * a.low
-        base_mid = 3350.0
-        thick_mid = 580.0 + 300.0 * a.mid
+        # Fase 5.3: bases y espesores derivados físicamente del perfil (LCL y bandas húmedas),
+        # con respaldo empírico documentado solo cuando el perfil es subsaturado.
+        base_low = float(np.clip(a.lcl_m, 1.5 * self.dy, LY - 1200.0))
+        low_band = (y >= max(base_low - 300.0, self.dy)) & (y <= min(base_low + 2200.0, 3200.0)) & (rh_profile >= 0.80)
+        if np.any(low_band):
+            z_lo = y[low_band]
+            thick_low = float(max(z_lo[-1] - z_lo[0] + self.dy, 2.0 * self.dy))
+            low_src = "perfil_rh>=80%"
+        else:
+            thick_low = 450.0 + 550.0 * a.low
+            low_src = "respaldo_empírico"
 
+        mid_mask = (y >= max(base_low + 600.0, 2200.0)) & (y <= min(5200.0, LY - 600.0))
+        if np.any(mid_mask) and float(rh_profile[mid_mask].max()) >= 0.55:
+            rh_mid_max = float(rh_profile[mid_mask].max())
+            moist_mid = mid_mask & (rh_profile >= min(0.80, 0.85 * rh_mid_max))
+            z_mi = y[moist_mid]
+            base_mid = float(z_mi[0])
+            thick_mid = float(max(z_mi[-1] - z_mi[0] + self.dy, 2.0 * self.dy))
+            mid_src = "perfil_banda_húmeda"
+        else:
+            base_mid = float(np.clip(a.freeze_m, 2400.0, 4800.0)) if a.freeze_m > 500.0 else 3350.0
+            thick_mid = 500.0 + 350.0 * a.mid
+            mid_src = "respaldo_isoterma_0C"
+
+        self.layer_derivation = {
+            "base_low_m": base_low,
+            "thick_low_m": thick_low,
+            "low_source": low_src,
+            "base_mid_m": base_mid,
+            "thick_mid_m": thick_mid,
+            "mid_source": mid_src,
+        }
         self.low_layer = (base_low, thick_low, a.low, inv_normal_cdf(1.0 - a.low) if a.low > 0.01 else 4.0)
         self.mid_layer = (base_mid, thick_mid, a.mid, inv_normal_cdf(1.0 - a.mid) if a.mid > 0.01 else 4.0)
         self.cirrus_thr = float(np.quantile(self.cirrus_samples, 1.0 - min(max(a.high, 0.0), 1.0)))
@@ -2247,18 +2334,19 @@ class GPUCloudObservatory:
         dth0_dz[1:-1] = (th0[2:] - th0[:-2]) / (2.0 * self.dy)
         dth0_dz[0] = (th0[1] - th0[0]) / self.dy
         dth0_dz[-1] = (th0[-1] - th0[-2]) / self.dy
-        # Fase 2.3: estado base explícito de vapor qv0_base sin recorte artificial de 0.81
-        rh0_base = np.clip(np.interp(y, a.z_agl, a.rh_pct) / 100.0, 0.0, 1.0)
+        # Fase 2.3 + 5.3: estado base explícito de vapor qv0_base sin recorte artificial
+        rh0_base = np.clip(rh_profile, 0.0, 1.0)
         qv0_base = rh0_base * qvs0
         rho0 = (p0 * 100.0) / (RD * T0 * (1.0 + 0.608 * qv0_base))
         self.th0_prof = th0.copy()
         self.dth0_dz_prof = dth0_dz.copy()
         self.qv0_base_prof = qv0_base.copy()
         self.rho0_prof = rho0.copy()
+        self.rh_profile = rh_profile.copy()
 
         env = np.zeros((3, self.ny, 4), dtype=np.float32)
         env[0, :, 0], env[0, :, 1], env[0, :, 2], env[0, :, 3] = p0, exner, th0, qvs0
-        env[1, :, 0], env[1, :, 1], env[1, :, 2], env[1, :, 3] = self.U_prof, self.W_prof, np.minimum(rh_env, 0.81), wind_weight
+        env[1, :, 0], env[1, :, 1], env[1, :, 2], env[1, :, 3] = self.U_prof, self.W_prof, rh_profile, wind_weight
         env[2, :, 0], env[2, :, 1], env[2, :, 2], env[2, :, 3] = dth0_dz, qv0_base, rho0, 0.0
         self.t_env.write(env.tobytes())
         self.t_goes.write(a.goes_local_rgba.tobytes())
@@ -2281,6 +2369,8 @@ class GPUCloudObservatory:
             "uEnvTex": 0, "uTerrainTex": 1, "uPatternTex": 2, "uGoesTex": 3,
             "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uCapeNorm": self.cape_norm,
             "uForcingEnable": 1 if self.forcing_enabled else 0,
+            "uNudgeEnable": 1 if (self.forcing_enabled and self.nudge_enabled) else 0,
+            "uUseGoes": 1 if (self.forcing_enabled and self.nudge_enabled and self.use_goes) else 0,
         })
         self.vel[self.vi].bind_to_image(0, read=False, write=True)
         self.thermo[self.ti].bind_to_image(1, read=False, write=True)
@@ -2355,8 +2445,11 @@ class GPUCloudObservatory:
         arr = np.frombuffer(self.t_cover.read(), dtype=np.float32).reshape(16, 16, 4)
         low_now, mid_now = float(arr[..., 0].mean()), float(arr[..., 1].mean())
         self.sim_cover = (low_now, mid_now)
-        self.bias[0] = float(np.clip(self.bias[0] + 0.028 * (self.atmos.low - low_now), -0.08, 0.24))
-        self.bias[1] = float(np.clip(self.bias[1] + 0.028 * (self.atmos.mid - mid_now), -0.08, 0.24))
+        if self.cover_feedback_enabled and self.nudge_enabled and self.forcing_enabled:
+            self.bias[0] = float(np.clip(self.bias[0] + 0.028 * (self.atmos.low - low_now), -0.08, 0.24))
+            self.bias[1] = float(np.clip(self.bias[1] + 0.028 * (self.atmos.mid - mid_now), -0.08, 0.24))
+        else:
+            self.bias = [0.0, 0.0]
 
     def step_physics(self, sun_up: float, dt: float | None = None) -> float:
         t0 = time.perf_counter()
@@ -2398,9 +2491,10 @@ class GPUCloudObservatory:
             "uShiftLow": tuple(self.shift_low), "uShiftMid": tuple(self.shift_mid),
             "uBias": (self.bias[0], self.bias[1]), "uPhase": self.phase,
             "uSunUp": float(sun_up), "uPrecipBoost": float(p_boost),
-            "uLift": float(self.lift), "uCapeNorm": float(self.cape_norm),
-            "uUseGoes": 1 if (self.use_goes and self.forcing_enabled) else 0,
+            "uLift": float(self.lift),
+            "uUseGoes": 1 if (self.use_goes and self.forcing_enabled and self.nudge_enabled) else 0,
             "uForcingEnable": 1 if self.forcing_enabled else 0,
+            "uNudgeEnable": 1 if (self.forcing_enabled and self.nudge_enabled) else 0,
             "uSpongeEnable": 1 if self.sponge_enabled else 0,
             "uMicroEnable": 1 if self.microphysics_enabled else 0,
             "uThetaRelaxRate": float(1.0 / self.tau_theta_relax) if (self.damping_enabled and self.tau_theta_relax and self.tau_theta_relax > 0.0) else 0.0,
@@ -2461,7 +2555,7 @@ class GPUCloudObservatory:
         self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * dt_step) % 1.0
         self.phase = (self.phase + dt_step / 2200.0) % (2.0 * math.pi)
         self.step_count += 1
-        if self.forcing_enabled and self.step_count % 6 == 0:
+        if self.forcing_enabled and self.cover_feedback_enabled and self.step_count % 6 == 0:
             self.update_cover_feedback()
         return (time.perf_counter() - t0) * 1000.0
 
@@ -2728,8 +2822,20 @@ class GPUCloudObservatory:
                 "history": [],
             }
 
+        forcing_info = {
+            "mode": self.sim_mode,
+            "mode_label": SIM_MODE_LABELS.get(self.sim_mode, self.sim_mode),
+            "forcing_enabled": bool(self.forcing_enabled),
+            "nudge_enabled": bool(self.forcing_enabled and self.nudge_enabled),
+            "use_goes": bool(self.forcing_enabled and self.nudge_enabled and self.use_goes),
+            "cover_feedback_enabled": bool(self.forcing_enabled and self.cover_feedback_enabled),
+            "bias": [float(self.bias[0]), float(self.bias[1])],
+            "layers": dict(self.layer_derivation),
+        }
+
         return {
             "clamps": clamps,
+            "forcing": forcing_info,
             "multigrid": mg_info,
             "grid": {"nx": self.nx, "ny": self.ny, "nz": self.nz, "dx_m": self.dx, "dy_m": self.dy, "dz_m": self.dz, "n_fluid": n_fluid},
             "step_count": int(self.step_count),
