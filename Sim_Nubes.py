@@ -67,6 +67,8 @@ REG_SPAN = 240_000.0
 
 PHYS_HZ = 14.0
 DT_SIM = 6.5
+# Fase 5.5: aceleración temporal por defecto (14 pasos/s * 6.5 s = 91x tiempo real), configurable en [1, 240]
+DEFAULT_TIME_SCALE = PHYS_HZ * DT_SIM
 WARMUP_STEPS = 22
 MG_PRE_SMOOTH, MG_COARSE_SMOOTH, MG_POST_SMOOTH = 4, 12, 4
 # Fase 4.3: parada adaptativa del solver multigrid de Poisson por tolerancia de residuo
@@ -162,6 +164,71 @@ class AtmosDataset:
     cirrus_alt_m: float
     goes_local_rgba: np.ndarray
     goes_reg_rg: np.ndarray
+
+
+def interpolate_atmos(a0: AtmosDataset, a1: AtmosDataset, alpha: float) -> AtmosDataset:
+    """Interpola linealmente (y log-linealmente en presión) entre dos estados AtmosDataset (Fase 5.5)."""
+    w = float(np.clip(alpha, 0.0, 1.0))
+    if w <= 0.0:
+        return a0
+    if w >= 1.0:
+        return a1
+    z = a0.z_agl.astype(np.float64)
+    same_z = (a0.z_agl.shape == a1.z_agl.shape) and np.allclose(a0.z_agl, a1.z_agl)
+    p1 = a1.p_hpa if same_z else np.exp(np.interp(z, a1.z_agl, np.log(np.maximum(a1.p_hpa, 1.0))))
+    t1 = a1.t_c if same_z else np.interp(z, a1.z_agl, a1.t_c)
+    td1 = a1.td_c if same_z else np.interp(z, a1.z_agl, a1.td_c)
+    rh1 = a1.rh_pct if same_z else np.interp(z, a1.z_agl, a1.rh_pct)
+    u1 = a1.u_east if same_z else np.interp(z, a1.z_agl, a1.u_east)
+    w1 = a1.w_south if same_z else np.interp(z, a1.z_agl, a1.w_south)
+
+    p_hpa = np.exp((1.0 - w) * np.log(np.maximum(a0.p_hpa, 1.0)) + w * np.log(np.maximum(p1, 1.0)))
+    gl = ((1.0 - w) * a0.goes_local_rgba.astype(np.float32) + w * a1.goes_local_rgba.astype(np.float32)).astype(np.float16)
+    gr = ((1.0 - w) * a0.goes_reg_rg.astype(np.float32) + w * a1.goes_reg_rg.astype(np.float32)).astype(np.float16)
+    return AtmosDataset(
+        stamp=f"{a0.stamp}->{a1.stamp}({w:.2f})",
+        source=a0.source if a0.source == a1.source else f"{a0.source}/{a1.source}",
+        goes_file=a0.goes_file if w < 0.5 else a1.goes_file,
+        z_agl=z.copy(),
+        p_hpa=p_hpa,
+        t_c=(1.0 - w) * a0.t_c + w * t1,
+        td_c=(1.0 - w) * a0.td_c + w * td1,
+        rh_pct=(1.0 - w) * a0.rh_pct + w * rh1,
+        u_east=(1.0 - w) * a0.u_east + w * u1,
+        w_south=(1.0 - w) * a0.w_south + w * w1,
+        precip_mm=float((1.0 - w) * a0.precip_mm + w * a1.precip_mm),
+        low=float((1.0 - w) * a0.low + w * a1.low),
+        mid=float((1.0 - w) * a0.mid + w * a1.mid),
+        high=float((1.0 - w) * a0.high + w * a1.high),
+        lcl_m=float((1.0 - w) * a0.lcl_m + w * a1.lcl_m),
+        freeze_m=float((1.0 - w) * a0.freeze_m + w * a1.freeze_m),
+        cape=float((1.0 - w) * a0.cape + w * a1.cape),
+        cin=float((1.0 - w) * a0.cin + w * a1.cin),
+        cirrus_alt_m=float((1.0 - w) * a0.cirrus_alt_m + w * a1.cirrus_alt_m),
+        goes_local_rgba=gl,
+        goes_reg_rg=gr,
+    )
+
+
+class AtmosTimeSeries:
+    """Serie temporal de snapshots AtmosDataset interpolados al reloj simulado (Fase 5.5)."""
+    def __init__(self, samples: list[tuple[float, AtmosDataset]]):
+        if not samples:
+            raise ValueError("AtmosTimeSeries requiere al menos un snapshot.")
+        self.samples = sorted(samples, key=lambda x: x[0])
+
+    def at(self, sim_time_s: float) -> AtmosDataset:
+        if len(self.samples) == 1 or sim_time_s <= self.samples[0][0]:
+            return self.samples[0][1]
+        if sim_time_s >= self.samples[-1][0]:
+            return self.samples[-1][1]
+        for i in range(len(self.samples) - 1):
+            t0, a0 = self.samples[i]
+            t1, a1 = self.samples[i + 1]
+            if t0 <= sim_time_s <= t1:
+                alpha = (sim_time_s - t0) / max(t1 - t0, 1e-9)
+                return interpolate_atmos(a0, a1, alpha)
+        return self.samples[-1][1]
 
 
 def smoothstep_np(a: float, b: float, x):
@@ -1980,32 +2047,41 @@ class ObservatoryHUD:
         return (255, int(240 + 15 * t), int(70 + 185 * t))
 
     def update(self, probe_2xny: np.ndarray, atmos: AtmosDataset, sim_cov: tuple[float, float],
-               probe_label: str = "CENTRO", refreshing: bool = False) -> None:
+               probe_label: str = "CENTRO", refreshing: bool = False,
+               sim_mode: str = "assimilation", sim_time_s: float = 0.0,
+               time_scale: float = DEFAULT_TIME_SCALE) -> None:
         tc, td, w_ms, qc = probe_2xny[0, :, 0], probe_2xny[0, :, 1], probe_2xny[0, :, 2], probe_2xny[0, :, 3]
         qi, qr = probe_2xny[1, :, 0], probe_2xny[1, :, 1]
+        n_y = len(tc)
+        dy_local = LY / float(n_y)
 
         self.history.append(self._attenuated_backscatter(qc, qi, qr))
         cloudy = np.where((qc + qi) > 0.06)[0]
-        self.cbh_m = float((cloudy[0] + 0.5) * DY) if len(cloudy) > 0 else None
+        self.cbh_m = float((cloudy[0] + 0.5) * dy_local) if len(cloudy) > 0 else None
 
         s = self.surf
         s.fill((10, 15, 24, 214))
         pygame.draw.rect(s, (75, 110, 150, 230), (0, 0, HUD_W, HUD_H), 1)
 
-        tag = "ACTUALIZANDO..." if refreshing else f"{probe_label} | {atmos.source}"
-        hdr = f"OBSERVATORIO CUENCA | {tag}"
-        s.blit(self.font_b.render(hdr[:66], True, (215, 235, 255)), (8, 5))
+        mode_lbl = SIM_MODE_LABELS.get(sim_mode, sim_mode.upper())
+        tag = "ACTUALIZANDO..." if refreshing else f"{mode_lbl} | {time_scale:.0f}x (+{sim_time_s/60.0:.1f}m)"
+        hdr = f"CUENCA 3D [{probe_label}] | {tag}"
+        self.last_header = hdr
+        s.blit(self.font_b.render(hdr[:68], True, (215, 235, 255)), (8, 5))
         cbh_txt = f"{self.cbh_m:.0f}m" if self.cbh_m is not None else "Desp."
-        sub = (f"CBH:{cbh_txt} LCL:{atmos.lcl_m:.0f}m 0°C:{atmos.freeze_m:.0f}m "
-               f"CAPE:{atmos.cape:.0f} GOES:{atmos.cirrus_alt_m/1000:.1f}km")
-        s.blit(self.font_s.render(sub[:68], True, (150, 210, 230)), (8, 22))
+        goes_txt = f"SAT:{atmos.cirrus_alt_m/1000:.1f}km" if sim_mode == "assimilation" else "SAT:OFF"
+        man_txt = " [MANUAL]" if sim_mode == "artistic" else ""
+        sub = (f"MOD CBH:{cbh_txt} | OM LCL:{atmos.lcl_m:.0f}m 0°C:{atmos.freeze_m:.0f}m | "
+               f"{goes_txt}{man_txt}")
+        self.last_subheader = sub
+        s.blit(self.font_s.render(sub[:70], True, (150, 210, 230)), (8, 22))
 
         lx, ly, lw, lh = 34, 43, 216, 204
         pygame.draw.rect(s, (12, 18, 30, 255), (lx, ly, lw, lh))
-        col_w, row_h = max(1, lw // 108), lh / float(NY)
+        col_w, row_h = max(1, lw // 108), lh / float(n_y)
         for idx, col_arr in enumerate(self.history):
             x0 = lx + idx * col_w
-            for j in range(self.ny):
+            for j in range(min(n_y, len(col_arr))):
                 v = float(col_arr[j])
                 if v > 0.04:
                     y0 = int(ly + lh - (j + 1) * row_h)
@@ -2016,8 +2092,9 @@ class ObservatoryHUD:
             for xx in range(lx, lx + lw, 8):
                 pygame.draw.line(s, (100, 215, 255), (xx, y_frz), (min(xx + 4, lx + lw), y_frz), 1)
         pygame.draw.rect(s, (90, 125, 160), (lx, ly, lw, lh), 1)
+        prov_short = "Asim" if sim_mode == "assimilation" else ("Man" if sim_mode == "artistic" else "Libre")
         s.blit(self.font_s.render(
-            f"Cielómetro [L] | SimB/M {100*sim_cov[0]:.0f}/{100*sim_cov[1]:.0f}%", True, (185, 205, 225)
+            f"Cielóm.[Mod] | B/M {100*sim_cov[0]:.0f}/{100*sim_cov[1]:.0f}% ({prov_short})", True, (185, 205, 225)
         ), (lx, ly + lh + 5))
         for km in (0, 2, 4, 6):
             yy = int(ly + lh - (km * 1000.0 / LY) * lh)
@@ -2028,7 +2105,7 @@ class ObservatoryHUD:
         t_min, t_max = -32.0, 24.0
         tx_fn = lambda tv: int(rx + np.clip((tv - t_min) / (t_max - t_min), 0.0, 1.0) * rw)
         ty_z = lambda zm: int(ry + rh_px - np.clip(zm / LY, 0.0, 1.0) * rh_px)
-        ty_j = lambda j: int(ry + rh_px - ((j + 0.5) / NY) * rh_px)
+        ty_j = lambda j: int(ry + rh_px - ((j + 0.5) / n_y) * rh_px)
 
         for t_ref, col_g in ((-20, (42, 56, 76)), (0, (70, 145, 195)), (15, (42, 56, 76))):
             pygame.draw.line(s, col_g, (tx_fn(t_ref), ry), (tx_fn(t_ref), ry + rh_px), 1)
@@ -2038,7 +2115,7 @@ class ObservatoryHUD:
             pygame.draw.lines(s, (120, 55, 55), False, [(tx_fn(float(t)), ty_z(float(z))) for z, t in zip(atmos.z_agl[obs_m], atmos.t_c[obs_m])], 1)
             pygame.draw.lines(s, (45, 110, 70), False, [(tx_fn(float(t)), ty_z(float(z))) for z, t in zip(atmos.z_agl[obs_m], atmos.td_c[obs_m])], 1)
 
-        for j in range(self.ny):
+        for j in range(n_y):
             yy = ty_j(j)
             ql_px = int(min(qc[j] * 48.0, 48.0))
             qi_px = int(min(qi[j] * 48.0, 48.0))
@@ -2054,10 +2131,10 @@ class ObservatoryHUD:
                 w_col = (245, 185, 70) if w_px > 0 else (175, 110, 235)
                 pygame.draw.line(s, w_col, (rx + rw - 26, yy), (rx + rw - 26 + w_px, yy), 2)
 
-        pygame.draw.lines(s, (245, 95, 85), False, [(tx_fn(float(tc[j])), ty_j(j)) for j in range(NY)], 2)
-        pygame.draw.lines(s, (85, 225, 130), False, [(tx_fn(float(td[j])), ty_j(j)) for j in range(NY)], 2)
+        pygame.draw.lines(s, (245, 95, 85), False, [(tx_fn(float(tc[j])), ty_j(j)) for j in range(n_y)], 2)
+        pygame.draw.lines(s, (85, 225, 130), False, [(tx_fn(float(td[j])), ty_j(j)) for j in range(n_y)], 2)
         pygame.draw.rect(s, (90, 125, 160), (rx, ry, rw, rh_px), 1)
-        s.blit(self.font_s.render("Sondeo GPU vs Obs: T/Td/q/w", True, (185, 205, 225)), (rx, ry + rh_px + 5))
+        s.blit(self.font_s.render("GPU(Mod) vs Perfil(OM): T/Td/q/w", True, (185, 205, 225)), (rx, ry + rh_px + 5))
 
         self.tex.write(pygame.image.tobytes(s, "RGBA", True))
 
@@ -2201,6 +2278,9 @@ class GPUCloudObservatory:
         self.shift_mid = np.zeros(2, dtype=np.float64)
         self.phase = 0.0
         self.step_count = 0
+        self.sim_time_s = 0.0
+        self.sim_time_scale = DEFAULT_TIME_SCALE
+        self.atmos_series: AtmosTimeSeries | None = None
         self.bias = [0.0, 0.0]
         self.sim_cover = (atmos.low, atmos.mid)
         self.upper_wind_dir = (1.0, 0.0)
@@ -2262,6 +2342,12 @@ class GPUCloudObservatory:
             self.cover_feedback_enabled = True
         if reinit:
             self._init_fields_gpu()
+
+    def set_atmos_series(self, series: AtmosTimeSeries | None) -> None:
+        """Conecta una serie temporal de perfiles para interpolar el forzamiento con sim_time_s."""
+        self.atmos_series = series
+        if series is not None:
+            self.set_atmos(series.at(self.sim_time_s), reinit=False)
 
     def set_atmos(self, a: AtmosDataset, reinit: bool = False) -> None:
         self.atmos = a
@@ -2377,6 +2463,7 @@ class GPUCloudObservatory:
         self.precip[self.ri].bind_to_image(2, read=False, write=True)
         self.pres.bind_to_image(3, read=False, write=True)
         self._run_fine(self.cs_init)
+        self.sim_time_s = 0.0
         self.reset_surface_precip()
         for _ in range(2):
             self._project_and_pack()
@@ -2555,6 +2642,11 @@ class GPUCloudObservatory:
         self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * dt_step) % 1.0
         self.phase = (self.phase + dt_step / 2200.0) % (2.0 * math.pi)
         self.step_count += 1
+        self.sim_time_s += dt_step
+        if self.atmos_series is not None:
+            saved_bias = list(self.bias)
+            self.set_atmos(self.atmos_series.at(self.sim_time_s), reinit=False)
+            self.bias = saved_bias
         if self.forcing_enabled and self.cover_feedback_enabled and self.step_count % 6 == 0:
             self.update_cover_feedback()
         return (time.perf_counter() - t0) * 1000.0
@@ -2825,6 +2917,8 @@ class GPUCloudObservatory:
         forcing_info = {
             "mode": self.sim_mode,
             "mode_label": SIM_MODE_LABELS.get(self.sim_mode, self.sim_mode),
+            "sim_time_s": float(self.sim_time_s),
+            "sim_time_scale": float(self.sim_time_scale),
             "forcing_enabled": bool(self.forcing_enabled),
             "nudge_enabled": bool(self.forcing_enabled and self.nudge_enabled),
             "use_goes": bool(self.forcing_enabled and self.nudge_enabled and self.use_goes),
@@ -3060,6 +3154,8 @@ def run_headless(
     cam_pos: tuple[float, float, float] | None = None,
     cam_yaw: float | None = None,
     cam_pitch: float | None = None,
+    mode: str = "assimilation",
+    time_scale: float = DEFAULT_TIME_SCALE,
     metrics_out: str | None = None,
     capture_out: str | None = None,
 ) -> dict:
@@ -3072,6 +3168,9 @@ def run_headless(
         gl_renderer = ctx.info.get("GL_RENDERER", "unknown")
         gl_version = ctx.info.get("GL_VERSION", "unknown")
         engine = GPUCloudObservatory(ctx, terrain_rgba, biomes_rgba, valley_asl, max_h, live_atmos)
+        engine.sim_time_scale = float(np.clip(time_scale, 1.0, 240.0))
+        if mode != "assimilation":
+            engine.set_mode(mode, reinit=True)
 
         env = compute_environment(when, valley_asl, engine.atmos.cirrus_alt_m)
         sun_y = float(env["sun_y"])
@@ -3166,6 +3265,9 @@ def run_headless(
                 "datetime_iso": when.isoformat(),
                 "steps": int(steps),
                 "dt_sim_s": float(DT_SIM),
+                "sim_mode": engine.sim_mode,
+                "sim_time_s": float(engine.sim_time_s),
+                "sim_time_scale": float(engine.sim_time_scale),
                 "camera": {
                     "pos_m": [float(v) for v in camera.pos],
                     "yaw_deg": float(camera.yaw),
@@ -3217,6 +3319,10 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=WIN_SIZE[1], help="Alto de render en modo headless")
     ap.add_argument("--scale", type=float, default=0.75, help="Escala de nubes en modo headless (sin temporal)")
     ap.add_argument("--no-temporal", action="store_true", help="Desactiva reproyección temporal Bayer 2x2 en headless")
+    ap.add_argument("--mode", type=str, choices=SIM_MODES, default="assimilation",
+                    help="Modo de simulación: free (libre sin nudging), assimilation (Obs+GOES), artistic (manual)")
+    ap.add_argument("--time-scale", type=float, default=DEFAULT_TIME_SCALE,
+                    help="Aceleración del tiempo simulado respecto al tiempo real (defecto: 91x)")
     ap.add_argument("--metrics-out", type=str, help="Ruta JSON donde guardar métricas de diagnóstico headless")
     ap.add_argument("--capture-out", type=str, help="Ruta PNG donde guardar captura de referencia headless")
     args = ap.parse_args()
@@ -3254,6 +3360,8 @@ def main() -> None:
             size=(args.width, args.height),
             scale=args.scale,
             temporal=not args.no_temporal,
+            mode=args.mode,
+            time_scale=args.time_scale,
             metrics_out=args.metrics_out,
             capture_out=args.capture_out,
         )
@@ -3293,6 +3401,9 @@ def main() -> None:
     print(f"[GPU] {ctx.info.get('GL_RENDERER', 'OpenGL')} | OpenGL {ctx.info.get('GL_VERSION', '')}")
 
     engine = GPUCloudObservatory(ctx, terrain_rgba, biomes_rgba, valley_asl, max_h, live_atmos)
+    engine.sim_time_scale = float(np.clip(args.time_scale, 1.0, 240.0))
+    if args.mode != "assimilation":
+        engine.set_mode(args.mode, reinit=True)
     hud = ObservatoryHUD(ctx)
 
     init_sun_y = float(sun_direction(now + timedelta(hours=hour_offset))[1])
@@ -3302,7 +3413,7 @@ def main() -> None:
     engine.update_cover_feedback()
     ctx.finish()
     print(f"[Física GPU] {WARMUP_STEPS} pasos ({NX}×{NY}×{NZ}, Fr={engine.lift:.2f}) en {(time.perf_counter()-t0)*1000:.0f} ms")
-    hud.update(engine.read_column_probe(), engine.atmos, engine.sim_cover, "CENTRO")
+    hud.update(engine.read_column_probe(), engine.atmos, engine.sim_cover, "CENTRO", False, engine.sim_mode, engine.sim_time_s, engine.sim_time_scale)
 
     print(
         "\nControles:\n"
@@ -3311,7 +3422,8 @@ def main() -> None:
         "  1 / 2 / 3 / 4     : Render 0.5x / 0.75x / 1.0x / Temporal Bayer 2x2 (Nativo)\n"
         "  I / L / M / Esp   : HUD / Sonda (Centro vs Cámara) / Microdetalle / Pausar física\n"
         "  U                 : Actualizar GOES-19 + Open-Meteo en segundo plano\n"
-        "  G / H / V / B     : Menos nubes / Más nubes / Lluvia / Restaurar observación\n"
+        "  N / [ / ] / 0     : Modo (Libre/Asim/Artístico) / Velocidad tiempo x0.5, x2, 1x\n"
+        "  G / H / V / B     : Menos nubes / Más nubes / Lluvia (Artístico) / Restaurar Asimilación\n"
         "  O / P / ESC       : Mirador de Turi / Captura PNG / Soltar ratón o salir\n"
     )
 
@@ -3401,10 +3513,19 @@ def main() -> None:
                     camera.pos[1] = max(camera.pos[1], engine.terrain_height_at(camera.pos[0], camera.pos[2]) + 140.0)
                 elif k == pygame.K_p:
                     capture_path = f"cuenca_obs_{datetime.now():%Y%m%d_%H%M%S}.png"
+                elif k == pygame.K_n:
+                    idx = (SIM_MODES.index(engine.sim_mode) + 1) % len(SIM_MODES)
+                    engine.set_mode(SIM_MODES[idx], reinit=False)
+                elif k == pygame.K_LEFTBRACKET:
+                    engine.sim_time_scale = max(1.0, engine.sim_time_scale * 0.5)
+                elif k == pygame.K_RIGHTBRACKET:
+                    engine.sim_time_scale = min(240.0, engine.sim_time_scale * 2.0)
+                elif k == pygame.K_0:
+                    engine.sim_time_scale = 1.0
                 elif k in (pygame.K_g, pygame.K_h):
                     d_cov = -0.15 if k == pygame.K_g else 0.15
                     a = engine.atmos
-                    engine.use_goes = False
+                    engine.set_mode("artistic", reinit=False)
                     engine.set_atmos(replace(
                         a, low=min(max(a.low + d_cov, 0.0), 0.96),
                         mid=min(max(a.mid + d_cov, 0.0), 0.96),
@@ -3412,9 +3533,10 @@ def main() -> None:
                     ), reinit=False)
                 elif k == pygame.K_v:
                     a = engine.atmos
+                    engine.set_mode("artistic", reinit=False)
                     engine.set_atmos(replace(a, precip_mm=0.0 if a.precip_mm > 0.5 else 2.2, source="Manual"), reinit=False)
                 elif k == pygame.K_b:
-                    engine.use_goes = True
+                    engine.set_mode("assimilation", reinit=False)
                     engine.set_atmos(live_atmos, reinit=False)
 
         width, height = pygame.display.get_window_size()
@@ -3438,6 +3560,7 @@ def main() -> None:
             env_key = ek
             env = compute_environment(when, valley_asl, engine.atmos.cirrus_alt_m)
 
+        phys_interval = DT_SIM / max(engine.sim_time_scale, 1.0)
         if not paused:
             phys_accum += dt
             if phys_accum >= phys_interval:
@@ -3445,7 +3568,7 @@ def main() -> None:
                 ms = engine.step_physics(env["sun_y"])
                 phys_ms_ema = 0.88 * phys_ms_ema + 0.12 * ms
             jl = min(int(engine.low_layer[0] / DY), NY - 1)
-            sim_dt = DT_SIM * PHYS_HZ * dt
+            sim_dt = engine.sim_time_scale * dt
             drift = (drift + np.array((engine.U_prof[jl], 0.12, engine.W_prof[jl])) * sim_dt) % NOISE_TILE_M
             cirrus_drift = (cirrus_drift + np.array((engine.U_prof[-1], engine.W_prof[-1])) * sim_dt) % (240_000.0, 240_000.0)
 
@@ -3458,7 +3581,7 @@ def main() -> None:
             else:
                 probe_data = engine.read_column_probe(None)
                 p_lbl = "CENTRO"
-            hud.update(probe_data, engine.atmos, engine.sim_cover, p_lbl, refresh_state["busy"])
+            hud.update(probe_data, engine.atmos, engine.sim_cover, p_lbl, refresh_state["busy"], engine.sim_mode, engine.sim_time_s, engine.sim_time_scale)
 
         aspect = width / float(height)
         vp = camera.view_proj(aspect)
@@ -3501,9 +3624,10 @@ def main() -> None:
             else:
                 time_tag = f"Sol {when:%H:%M} (Obs {engine.atmos.stamp})"
             pygame.display.set_caption(
-                f"Cuenca Obs 3D [{engine.atmos.source}] {time_tag} | "
+                f"Cuenca 3D [{SIM_MODE_LABELS.get(engine.sim_mode, engine.sim_mode)}] "
+                f"{engine.sim_time_scale:.0f}x (+{engine.sim_time_s/60:.1f}m) | {time_tag} | "
                 f"{clock.get_fps():.0f} FPS | {st} | {mode_tag} | "
-                f"Sim {100*sc_l:.0f}/{100*sc_m:.0f}% | {describe_atmos(engine.atmos)}"
+                f"Mod B/M {100*sc_l:.0f}/{100*sc_m:.0f}% | {describe_atmos(engine.atmos)}"
             )
 
     pygame.quit()
