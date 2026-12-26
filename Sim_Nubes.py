@@ -159,8 +159,23 @@ def qsat_water_np(temp_k: np.ndarray, p_hpa: np.ndarray) -> np.ndarray:
     return (EPS_GAS * es) / np.maximum(p_hpa - es, 1.5)
 
 
-def ensure_npz_exist(refresh: bool = False) -> None:
-    if refresh or not (os.path.exists(STATIC_NPZ) and os.path.exists(LIVE_NPZ)):
+def parse_fixed_datetime(dt_str: str) -> datetime:
+    """Parsea una fecha/hora ISO-8601 y la normaliza a TZ_EC (UTC-5)."""
+    dt = datetime.fromisoformat(dt_str)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=TZ_EC)
+    return dt.astimezone(TZ_EC)
+
+
+def ensure_npz_exist(
+    refresh: bool = False,
+    static_path: str = STATIC_NPZ,
+    live_path: str = LIVE_NPZ,
+) -> None:
+    if refresh or not (os.path.exists(static_path) and os.path.exists(live_path)):
+        if static_path != STATIC_NPZ or live_path != LIVE_NPZ:
+            missing = [p for p in (static_path, live_path) if not os.path.exists(p)]
+            raise FileNotFoundError(f"No se encontraron los archivos .npz especificados: {missing}")
         if not os.path.exists(PIPELINE_SCRIPT):
             raise FileNotFoundError(
                 f"Faltan los .npz y no se encontró {PIPELINE_SCRIPT}. "
@@ -170,8 +185,8 @@ def ensure_npz_exist(refresh: bool = False) -> None:
         subprocess.run([sys.executable, PIPELINE_SCRIPT], check=True)
 
 
-def load_static_gis() -> tuple[np.ndarray, np.ndarray, float, float]:
-    d = np.load(STATIC_NPZ)
+def load_static_gis(path: str = STATIC_NPZ) -> tuple[np.ndarray, np.ndarray, float, float]:
+    d = np.load(path)
     h_agl = d["elevation_agl"].astype(np.float32)
     urban = d["urban_mask"].astype(np.float32)
     water = d["water_mask"].astype(np.float32)
@@ -186,8 +201,8 @@ def load_static_gis() -> tuple[np.ndarray, np.ndarray, float, float]:
     return terrain_rgba, biomes_rgba, float(d["valley_asl"]), float(h_agl.max())
 
 
-def load_live_atmos(valley_asl: float) -> AtmosDataset:
-    d = np.load(LIVE_NPZ, allow_pickle=False)
+def load_live_atmos(valley_asl: float, path: str = LIVE_NPZ) -> AtmosDataset:
+    d = np.load(path, allow_pickle=False)
     stamp = str(d["stamp"].item())[-5:]
     goes_file = str(d["goes_c13_file"].item())
 
@@ -1759,9 +1774,11 @@ class GPUCloudObservatory:
         self.terrain_h = terrain_rgba[..., 0].copy()
         self.max_terrain_h = max_h
 
-        self.t_terrain = ctx.texture((TERRAIN_N, TERRAIN_N), 4, terrain_rgba.tobytes(), dtype="f4")
-        self.t_biomes = ctx.texture((TERRAIN_N, TERRAIN_N), 4, biomes_rgba.tobytes(), dtype="f2")
-        self.t_goes = ctx.texture((TERRAIN_N, TERRAIN_N), 4, dtype="f2")
+        terr_h, terr_w = terrain_rgba.shape[:2]
+        goes_h, goes_w = atmos.goes_local_rgba.shape[:2]
+        self.t_terrain = ctx.texture((terr_w, terr_h), 4, terrain_rgba.tobytes(), dtype="f4")
+        self.t_biomes = ctx.texture((terr_w, terr_h), 4, biomes_rgba.tobytes(), dtype="f2")
+        self.t_goes = ctx.texture((goes_w, goes_h), 4, dtype="f2")
         reg_n = atmos.goes_reg_rg.shape[0]
         self.t_goes_reg = ctx.texture((reg_n, reg_n), 2, dtype="f2")
         for t in (self.t_terrain, self.t_biomes, self.t_goes, self.t_goes_reg):
@@ -1858,8 +1875,9 @@ class GPUCloudObservatory:
         return prog, self.ctx.vertex_array(prog, [])
 
     def terrain_height_at(self, x_m: float, z_m: float) -> float:
-        u = np.clip(x_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (TERRAIN_N - 1)
-        v = np.clip(z_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (TERRAIN_N - 1)
+        th_h, th_w = self.terrain_h.shape
+        u = np.clip(x_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (th_w - 1)
+        v = np.clip(z_m / TERRAIN_SPAN + 0.5, 0.0, 0.999) * (th_h - 1)
         return float(self.terrain_h[int(v), int(u)])
 
     def set_atmos(self, a: AtmosDataset, reinit: bool = False) -> None:
@@ -2235,17 +2253,31 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Observatorio Atmosférico 3D GPU conectado a datos reales de Cuenca")
     ap.add_argument("--refresh", action="store_true", help="Actualizar GOES-19 + Open-Meteo antes de abrir")
     ap.add_argument("--hora", type=float, help="Hora local inicial (0..24), ej. 17.3")
+    ap.add_argument("--datetime", type=str, help="Fecha y hora fijas ISO-8601 (ej. 2026-03-20T15:00:00-05:00)")
+    ap.add_argument("--static-npz", type=str, default=STATIC_NPZ, help="Ruta a cuenca_static_gis.npz")
+    ap.add_argument("--live-npz", type=str, default=LIVE_NPZ, help="Ruta a cuenca_live_atmos.npz")
+    ap.add_argument("--synthetic", action="store_true", help="Genera y usa datos sintéticos deterministas sin internet")
     args = ap.parse_args()
 
-    ensure_npz_exist(refresh=args.refresh)
-    terrain_rgba, biomes_rgba, valley_asl, max_h = load_static_gis()
-    live_atmos = load_live_atmos(valley_asl)
+    static_path, live_path = args.static_npz, args.live_npz
+    if args.synthetic:
+        from synthetic_data import DEFAULT_DATETIME_ISO, generate_synthetic_dataset
+        synth_dir = os.path.join(BASE_DIR, "synthetic_data")
+        dt_iso = args.datetime or DEFAULT_DATETIME_ISO
+        static_path, live_path = generate_synthetic_dataset(synth_dir, stamp_iso=dt_iso)
+        if args.datetime is None and args.hora is None:
+            args.datetime = DEFAULT_DATETIME_ISO
 
-    print(f"[GIS] Copernicus 30m + ESA 10m (40 km) | Valle: {valley_asl:.0f} m ASL | Cima máx: +{max_h:.0f} m")
+    ensure_npz_exist(refresh=args.refresh, static_path=static_path, live_path=live_path)
+    terrain_rgba, biomes_rgba, valley_asl, max_h = load_static_gis(static_path)
+    live_atmos = load_live_atmos(valley_asl, live_path)
+
+    print(f"[GIS] {os.path.basename(static_path)} ({terrain_rgba.shape[1]}x{terrain_rgba.shape[0]}) | Valle: {valley_asl:.0f} m ASL | Cima máx: +{max_h:.0f} m")
     print(f"[Obs {live_atmos.stamp}] {describe_atmos(live_atmos)}")
     print(f"[GOES-19] {live_atmos.goes_file}")
 
-    now = datetime.now(TZ_EC)
+    fixed_base_dt = parse_fixed_datetime(args.datetime) if args.datetime else None
+    now = fixed_base_dt if fixed_base_dt is not None else datetime.now(TZ_EC)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     hour_offset = 0.0 if args.hora is None else (midnight + timedelta(hours=args.hora) - now).total_seconds() / 3600.0
 
