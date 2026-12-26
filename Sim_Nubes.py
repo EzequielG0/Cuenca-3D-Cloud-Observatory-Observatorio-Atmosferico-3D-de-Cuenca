@@ -130,7 +130,11 @@ class AtmosDataset:
 
 
 def smoothstep_np(a: float, b: float, x):
-    t = np.clip((x - a) / (b - a), 0.0, 1.0)
+    d = b - a
+    if abs(d) < 1e-12:
+        res = np.where(np.asarray(x) >= a, 1.0, 0.0)
+        return float(res) if np.ndim(x) == 0 else res
+    t = np.clip((x - a) / d, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
 
@@ -455,7 +459,9 @@ const vec3 DOMAIN = vec3(LX, LY, LZ);
 const vec3 CELL = vec3(DX, DY, DZ);
 
 float sstep(float a, float b, float x) {
-    float t = clamp((x - a) / max(b - a, 1e-6), 0.0, 1.0);
+    float d = b - a;
+    if (abs(d) < 1e-6) return (x >= a) ? 1.0 : 0.0;
+    float t = clamp((x - a) / d, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
 float qsatWater(float tempK, float pHpa) {
@@ -1333,7 +1339,7 @@ void main() {
     }
 
     // Alumbrado urbano orgánico: se enciende recién en el crepúsculo civil, sin cuadrícula rígida
-    float duskL = smoothstep(0.015, -0.075, uSunDir.y);
+    float duskL = 1.0 - smoothstep(-0.075, 0.015, uSunDir.y);
     if (duskL > 0.005 && urban > 0.02) {
 
         float blkMask = smoothstep(0.25, 0.75, hash21(floor(pCity / 420.0)));
