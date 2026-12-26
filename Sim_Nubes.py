@@ -2647,7 +2647,7 @@ class GPUCloudObservatory:
             "qi_mean_gkg": [],
             "qr_mean_gkg": [],
         }
-        for j in range(NY):
+        for j in range(self.ny):
             m = fluid[:, j, :]
             cnt = int(m.sum())
             profiles["z_agl_m"].append(float(y_centers[j]))
