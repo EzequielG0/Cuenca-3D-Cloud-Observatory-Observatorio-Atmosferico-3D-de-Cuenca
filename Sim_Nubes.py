@@ -23,6 +23,7 @@ Controles:
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import subprocess
@@ -1766,6 +1767,17 @@ def set_uniforms(prog, values: dict) -> None:
         u.value = val
 
 
+def create_headless_context() -> moderngl.Context:
+    """Crea un contexto OpenGL 4.3+ standalone sin ventana (EGL preferido en Linux)."""
+    errors: list[str] = []
+    for kwargs in ({"require": 430, "backend": "egl"}, {"require": 430}):
+        try:
+            return moderngl.create_standalone_context(**kwargs)
+        except Exception as exc:
+            errors.append(f"{kwargs}: {exc}")
+    raise RuntimeError("No se pudo crear un contexto OpenGL 4.3 headless: " + " | ".join(errors))
+
+
 class GPUCloudObservatory:
     def __init__(self, ctx: moderngl.Context, terrain_rgba: np.ndarray, biomes_rgba: np.ndarray,
                  valley_asl: float, max_h: float, atmos: AtmosDataset):
@@ -1798,6 +1810,7 @@ class GPUCloudObservatory:
         self.t_env = ctx.texture((NY, 2), 4, dtype="f4")
         self.t_probe = ctx.texture((NY, 2), 4, dtype="f4")
         self.t_cover = ctx.texture((16, 16), 4, dtype="f4")
+        self.t_dummy_hud = ctx.texture((1, 1), 4, bytes(4))
         for t in (self.t_env, self.t_probe, self.t_cover):
             t.filter = (moderngl.NEAREST, moderngl.NEAREST)
 
@@ -2080,6 +2093,168 @@ class GPUCloudObservatory:
         self.ctx.memory_barrier()
         return np.frombuffer(self.t_probe.read(), dtype=np.float32).reshape(2, NY, 4)
 
+    def _terrain_at_grid_xz(self) -> np.ndarray:
+        """Muestrea self.terrain_h en los centros (z, x) de la malla 3D igual que GLSL terrainAtCell."""
+        th_h, th_w = self.terrain_h.shape
+        gx = np.arange(NX, dtype=np.float64)
+        gz = np.arange(NZ, dtype=np.float64)
+        wx = ((gx + 0.5) / NX - 0.5) * LX
+        wz = ((gz + 0.5) / NZ - 0.5) * LZ
+        u = np.clip(wx / TERRAIN_SPAN + 0.5, 0.001, 0.999)
+        v = np.clip(wz / TERRAIN_SPAN + 0.5, 0.001, 0.999)
+
+        # Bilineal equivalente a OpenGL GL_LINEAR (centros de texel en i + 0.5)
+        fx = np.clip(u * th_w - 0.5, 0.0, th_w - 1.0)
+        fz = np.clip(v * th_h - 0.5, 0.0, th_h - 1.0)
+        x0 = np.floor(fx).astype(np.int64)
+        z0 = np.floor(fz).astype(np.int64)
+        x1 = np.minimum(x0 + 1, th_w - 1)
+        z1 = np.minimum(z0 + 1, th_h - 1)
+        ax = (fx - x0)[None, :]
+        az = (fz - z0)[:, None]
+
+        h00 = self.terrain_h[np.ix_(z0, x0)]
+        h10 = self.terrain_h[np.ix_(z0, x1)]
+        h01 = self.terrain_h[np.ix_(z1, x0)]
+        h11 = self.terrain_h[np.ix_(z1, x1)]
+        return ((1.0 - az) * ((1.0 - ax) * h00 + ax * h10) + az * ((1.0 - ax) * h01 + ax * h11)).astype(np.float64)
+
+    def read_fields_3d(self) -> dict[str, np.ndarray]:
+        """Lee los campos 3D actuales de la GPU en orden (NZ, NY, NX[, C])."""
+        self.ctx.finish()
+        vel = np.frombuffer(self.vel[self.vi].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
+        thermo = np.frombuffer(self.thermo[self.ti].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
+        precip = np.frombuffer(self.precip[self.ri].read(), dtype=np.float32).reshape(NZ, NY, NX)
+        env = np.frombuffer(self.t_env.read(), dtype=np.float32).reshape(2, NY, 4)
+        return {"vel": vel, "thermo": thermo, "precip": precip, "env": env}
+
+    def compute_diagnostics(self) -> dict:
+        """Calcula métricas físicas de línea base sin alterar el estado del solver."""
+        fields = self.read_fields_3d()
+        vel = fields["vel"].astype(np.float64)       # (NZ, NY, NX, 4): u, w, v_south, _
+        thermo = fields["thermo"].astype(np.float64) # (NZ, NY, NX, 4): theta', qv, qc, qi
+        qr = fields["precip"].astype(np.float64)     # (NZ, NY, NX)
+        env = fields["env"].astype(np.float64)       # (2, NY, 4)
+
+        p0_hpa = env[0, :, 0]
+        exner = env[0, :, 1]
+        th0 = env[0, :, 2]
+        t0_k = th0 * exner
+        rho0 = (p0_hpa * 100.0) / (RD * t0_k)  # kg/m^3
+
+        y_centers = (np.arange(NY, dtype=np.float64) + 0.5) * DY
+        h_terr = self._terrain_at_grid_xz()  # (NZ, NX)
+        fluid = y_centers[None, :, None] >= h_terr[:, None, :]  # (NZ, NY, NX)
+        n_fluid = int(fluid.sum())
+
+        u = np.where(fluid, vel[..., 0], 0.0)
+        w = np.where(fluid, vel[..., 1], 0.0)
+        v = np.where(fluid, vel[..., 2], 0.0)
+
+        # Divergencia centrada idéntica a CS_VORT_DIV (fvo):
+        # X y Z usan clamp en bordes; Y usa 0 fuera de [0, NY-1]; celdas sólidas -> 0
+        u_xp = np.concatenate([u[:, :, 1:], u[:, :, -1:]], axis=2)
+        u_xm = np.concatenate([u[:, :, :1], u[:, :, :-1]], axis=2)
+        w_yp = np.concatenate([w[:, 1:, :], np.zeros((NZ, 1, NX), dtype=np.float64)], axis=1)
+        w_ym = np.concatenate([np.zeros((NZ, 1, NX), dtype=np.float64), w[:, :-1, :]], axis=1)
+        v_zp = np.concatenate([v[1:, :, :], v[-1:, :, :]], axis=0)
+        v_zm = np.concatenate([v[:1, :, :], v[:-1, :, :]], axis=0)
+
+        div = (u_xp - u_xm) / (2.0 * DX) + (w_yp - w_ym) / (2.0 * DY) + (v_zp - v_zm) / (2.0 * DZ)
+        div_f = div[fluid]
+
+        th_p = thermo[..., 0]
+        qv = thermo[..., 1]
+        qc = thermo[..., 2]
+        qi = thermo[..., 3]
+        q_tot = qv + qc + qi + qr
+
+        dv = DX * DY * DZ
+        rho_3d = rho0[None, :, None]
+
+        def _water_stats(arr: np.ndarray) -> dict[str, float]:
+            af = arr[fluid]
+            mass_kg = float(np.sum((arr * rho_3d)[fluid]) * dv)
+            return {
+                "mean_kgkg": float(af.mean()) if n_fluid else 0.0,
+                "mean_gkg": float(af.mean() * 1000.0) if n_fluid else 0.0,
+                "max_gkg": float(af.max() * 1000.0) if n_fluid else 0.0,
+                "min_kgkg": float(af.min()) if n_fluid else 0.0,
+                "volume_integral_m3_kgkg": float(af.sum() * dv),
+                "approx_mass_kg": mass_kg,
+            }
+
+        # Perfiles verticales medios sobre celdas fluidas
+        temp_k = np.clip((th0[None, :, None] + th_p) * exner[None, :, None], 190.0, 330.0)
+        qsw = qsat_water_np(temp_k, p0_hpa[None, :, None])
+        rh_pct = 100.0 * qv / np.maximum(qsw, 1e-8)
+
+        profiles = {
+            "z_agl_m": [],
+            "n_fluid": [],
+            "theta_p_mean_k": [],
+            "qv_mean_gkg": [],
+            "rh_mean_pct": [],
+            "qc_mean_gkg": [],
+            "qi_mean_gkg": [],
+            "qr_mean_gkg": [],
+        }
+        for j in range(NY):
+            m = fluid[:, j, :]
+            cnt = int(m.sum())
+            profiles["z_agl_m"].append(float(y_centers[j]))
+            profiles["n_fluid"].append(cnt)
+            if cnt > 0:
+                profiles["theta_p_mean_k"].append(float(th_p[:, j, :][m].mean()))
+                profiles["qv_mean_gkg"].append(float(qv[:, j, :][m].mean() * 1000.0))
+                profiles["rh_mean_pct"].append(float(rh_pct[:, j, :][m].mean()))
+                profiles["qc_mean_gkg"].append(float(qc[:, j, :][m].mean() * 1000.0))
+                profiles["qi_mean_gkg"].append(float(qi[:, j, :][m].mean() * 1000.0))
+                profiles["qr_mean_gkg"].append(float(qr[:, j, :][m].mean() * 1000.0))
+            else:
+                for k in ("theta_p_mean_k", "qv_mean_gkg", "rh_mean_pct", "qc_mean_gkg", "qi_mean_gkg", "qr_mean_gkg"):
+                    profiles[k].append(0.0)
+
+        # Cobertura (tanto CS_COVER como dominio completo)
+        self.update_cover_feedback()
+        split_y = int(3000.0 / DY)
+        q_cond = np.where(fluid, qc + qi, 0.0)
+        low_col = np.max(q_cond[:, 1:split_y, :], axis=1) > CLOUD_VISIBLE
+        mid_col = np.max(q_cond[:, split_y:NY - 1, :], axis=1) > CLOUD_VISIBLE
+        tot_col = low_col | mid_col
+
+        has_nan = bool(
+            np.isnan(vel).any() or np.isnan(thermo).any() or np.isnan(qr).any()
+        )
+
+        return {
+            "grid": {"nx": NX, "ny": NY, "nz": NZ, "dx_m": DX, "dy_m": DY, "dz_m": DZ, "n_fluid": n_fluid},
+            "step_count": int(self.step_count),
+            "has_nan": has_nan,
+            "max_abs_w_ms": float(np.max(np.abs(w[fluid]))) if n_fluid else 0.0,
+            "max_speed_ms": float(np.max(np.sqrt(u[fluid]**2 + w[fluid]**2 + v[fluid]**2))) if n_fluid else 0.0,
+            "divergence": {
+                "l2_s_inv": float(np.linalg.norm(div_f)) if n_fluid else 0.0,
+                "rms_s_inv": float(np.sqrt(np.mean(div_f ** 2))) if n_fluid else 0.0,
+                "max_abs_s_inv": float(np.max(np.abs(div_f))) if n_fluid else 0.0,
+            },
+            "water": {
+                "qv": _water_stats(qv),
+                "qc": _water_stats(qc),
+                "qi": _water_stats(qi),
+                "qr": _water_stats(qr),
+                "total": _water_stats(q_tot),
+            },
+            "coverage": {
+                "sim_cover_low": float(self.sim_cover[0]),
+                "sim_cover_mid": float(self.sim_cover[1]),
+                "domain_cover_low": float(low_col.mean()),
+                "domain_cover_mid": float(mid_col.mean()),
+                "domain_cover_total": float(tot_col.mean()),
+            },
+            "profiles": profiles,
+        }
+
     def ensure_fbos(self, size: tuple[int, int], scale: float, temporal: bool) -> None:
         key = (size, round(scale, 2), temporal)
         if key == self.fb_key:
@@ -2117,7 +2292,7 @@ class GPUCloudObservatory:
 
     def render(self, size: tuple[int, int], scale: float, temporal: bool, uniforms: dict,
                view_proj: np.ndarray, prev_vp: np.ndarray, sun_y: float, alt_asl: float,
-               hud_tex, show_hud: bool) -> None:
+               hud_tex, show_hud: bool, target_fbo=None) -> None:
         self.ensure_fbos(size, scale, temporal)
 
         lkey = (round(sun_y, 3), round(alt_asl / 120.0))
@@ -2184,9 +2359,10 @@ class GPUCloudObservatory:
         else:
             cloud_col_tex, cloud_dist_tex = self.t_cloud_raw, self.t_dist_raw
 
-        self.ctx.screen.use()
+        (target_fbo if target_fbo is not None else self.ctx.screen).use()
         self.ctx.viewport = (0, 0, size[0], size[1])
-        self.t_scene.use(6); cloud_col_tex.use(7); cloud_dist_tex.use(8); hud_tex.use(9)
+        self.t_scene.use(6); cloud_col_tex.use(7); cloud_dist_tex.use(8)
+        (hud_tex if hud_tex is not None else self.t_dummy_hud).use(9)
         set_uniforms(self.p_comp, {
             "uScene": 6, "uClouds": 7, "uCloudDist": 8, "uHudTex": 9,
             "uExposure": uniforms["uExposure"], "uShowHud": 1 if show_hud else 0,
@@ -2249,6 +2425,161 @@ class Camera:
         self.pos[1] = min(max(self.pos[1], floor_h), 14_500.0)
 
 
+def run_headless(
+    static_path: str,
+    live_path: str,
+    when: datetime,
+    steps: int = WARMUP_STEPS,
+    render_frames: int = 4,
+    size: tuple[int, int] = WIN_SIZE,
+    scale: float = 0.75,
+    temporal: bool = True,
+    detail: bool = True,
+    cam_pos: tuple[float, float, float] | None = None,
+    cam_yaw: float | None = None,
+    cam_pitch: float | None = None,
+    metrics_out: str | None = None,
+    capture_out: str | None = None,
+) -> dict:
+    """Ejecuta N pasos de física y render opcional sin ventana (modo headless determinista)."""
+    terrain_rgba, biomes_rgba, valley_asl, max_h = load_static_gis(static_path)
+    live_atmos = load_live_atmos(valley_asl, live_path)
+
+    ctx = create_headless_context()
+    try:
+        gl_renderer = ctx.info.get("GL_RENDERER", "unknown")
+        gl_version = ctx.info.get("GL_VERSION", "unknown")
+        engine = GPUCloudObservatory(ctx, terrain_rgba, biomes_rgba, valley_asl, max_h, live_atmos)
+
+        env = compute_environment(when, valley_asl, engine.atmos.cirrus_alt_m)
+        sun_y = float(env["sun_y"])
+
+        ctx.finish()
+        step_times_ms: list[float] = []
+        t_phys_start = time.perf_counter()
+        for _ in range(steps):
+            t_s0 = time.perf_counter()
+            engine.step_physics(sun_y)
+            ctx.finish()
+            step_times_ms.append((time.perf_counter() - t_s0) * 1000.0)
+        total_phys_ms = (time.perf_counter() - t_phys_start) * 1000.0
+
+        diag = engine.compute_diagnostics()
+
+        # Render offscreen determinista con cámara y fecha/hora fijas
+        render_times_ms: list[float] = []
+        n_frames = max(int(render_frames), 1 if capture_out else 0)
+        camera = Camera()
+        if cam_pos is not None:
+            camera.pos = np.array(cam_pos, dtype=np.float64)
+        else:
+            camera.pos[1] = max(camera.pos[1], engine.terrain_height_at(camera.pos[0], camera.pos[2]) + 140.0)
+        if cam_yaw is not None:
+            camera.yaw = float(cam_yaw)
+        if cam_pitch is not None:
+            camera.pitch = float(cam_pitch)
+
+        if n_frames > 0:
+            w, h = int(size[0]), int(size[1])
+            color_out = ctx.texture((w, h), 4, dtype="f1")
+            out_fbo = ctx.framebuffer(color_attachments=[color_out])
+            try:
+                aspect = w / float(h)
+                vp = camera.view_proj(aspect)
+                prev_vp = vp.copy()
+                right, up, fwd = camera.basis()
+                tan_y = math.tan(math.radians(FOV_Y) * 0.5)
+
+                jl = min(int(engine.low_layer[0] / DY), NY - 1)
+                sim_t = float(engine.step_count * DT_SIM)
+                drift = (np.array((engine.U_prof[jl], 0.12, engine.W_prof[jl])) * sim_t) % NOISE_TILE_M
+                cirrus_drift = (np.array((engine.U_prof[-1], engine.W_prof[-1])) * sim_t) % (240_000.0, 240_000.0)
+
+                uniforms = dict(env["uniforms"])
+                uniforms.update({
+                    "uDomain": (LX, LY, LZ), "uCamPos": camera.pos,
+                    "uCamRot": np.vstack((right, up, -fwd)), "uTan": (tan_y * aspect, tan_y),
+                    "uBlend": 1.0, "uDetail": int(detail),
+                    "uDrift": drift, "uCirrusDrift": cirrus_drift,
+                    "uCirrusCover": float(engine.atmos.high), "uCirrusThr": float(engine.cirrus_thr),
+                    "uTime": float(sim_t % 1000.0),
+                })
+
+                ctx.finish()
+                for _ in range(n_frames):
+                    t_r0 = time.perf_counter()
+                    engine.render(
+                        (w, h), scale, temporal, uniforms, vp, prev_vp,
+                        sun_y, valley_asl + camera.pos[1], None, False, target_fbo=out_fbo
+                    )
+                    ctx.finish()
+                    render_times_ms.append((time.perf_counter() - t_r0) * 1000.0)
+                    prev_vp = vp
+
+                if capture_out:
+                    os.makedirs(os.path.dirname(os.path.abspath(capture_out)), exist_ok=True)
+                    raw = out_fbo.read(components=3)
+                    arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))[::-1, :, :]
+                    try:
+                        from PIL import Image
+                        Image.fromarray(arr, mode="RGB").save(capture_out)
+                    except ImportError:
+                        img = pygame.image.frombuffer(arr.tobytes(), (w, h), "RGB")
+                        pygame.image.save(img, capture_out)
+            finally:
+                out_fbo.release()
+                color_out.release()
+
+        st_arr = np.array(step_times_ms, dtype=np.float64) if step_times_ms else np.zeros(1)
+        rt_arr = np.array(render_times_ms, dtype=np.float64) if render_times_ms else np.array([], dtype=np.float64)
+        render_ms_mean = float(rt_arr.mean()) if rt_arr.size else None
+        render_fps = float(1000.0 / render_ms_mean) if (render_ms_mean and render_ms_mean > 0.0) else None
+
+        result = {
+            "meta": {
+                "gl_renderer": gl_renderer,
+                "gl_version": gl_version,
+                "static_npz": os.path.abspath(static_path),
+                "live_npz": os.path.abspath(live_path),
+                "datetime_iso": when.isoformat(),
+                "steps": int(steps),
+                "dt_sim_s": float(DT_SIM),
+                "camera": {
+                    "pos_m": [float(v) for v in camera.pos],
+                    "yaw_deg": float(camera.yaw),
+                    "pitch_deg": float(camera.pitch),
+                },
+                "render_config": {
+                    "width": int(size[0]),
+                    "height": int(size[1]),
+                    "scale": float(scale),
+                    "temporal": bool(temporal),
+                    "detail": bool(detail),
+                    "frames": int(n_frames),
+                },
+            },
+            "timing": {
+                "step_ms_mean": float(st_arr.mean()) if step_times_ms else 0.0,
+                "step_ms_median": float(np.median(st_arr)) if step_times_ms else 0.0,
+                "step_ms_p95": float(np.percentile(st_arr, 95)) if step_times_ms else 0.0,
+                "step_ms_min": float(st_arr.min()) if step_times_ms else 0.0,
+                "step_ms_max": float(st_arr.max()) if step_times_ms else 0.0,
+                "total_phys_ms": float(total_phys_ms),
+                "render_ms_mean": render_ms_mean,
+                "render_fps": render_fps,
+            },
+            "diagnostics": diag,
+        }
+
+        if metrics_out:
+            os.makedirs(os.path.dirname(os.path.abspath(metrics_out)), exist_ok=True)
+            with open(metrics_out, "w", encoding="utf-8") as fh:
+                json.dump(result, fh, indent=2)
+        return result
+    finally:
+        ctx.release()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Observatorio Atmosférico 3D GPU conectado a datos reales de Cuenca")
     ap.add_argument("--refresh", action="store_true", help="Actualizar GOES-19 + Open-Meteo antes de abrir")
@@ -2257,6 +2588,15 @@ def main() -> None:
     ap.add_argument("--static-npz", type=str, default=STATIC_NPZ, help="Ruta a cuenca_static_gis.npz")
     ap.add_argument("--live-npz", type=str, default=LIVE_NPZ, help="Ruta a cuenca_live_atmos.npz")
     ap.add_argument("--synthetic", action="store_true", help="Genera y usa datos sintéticos deterministas sin internet")
+    ap.add_argument("--headless", action="store_true", help="Ejecuta sin ventana (contexto OpenGL standalone)")
+    ap.add_argument("--steps", type=int, default=WARMUP_STEPS, help="Pasos de física en modo headless")
+    ap.add_argument("--render-frames", type=int, default=4, help="Fotogramas a renderizar en modo headless")
+    ap.add_argument("--width", type=int, default=WIN_SIZE[0], help="Ancho de render en modo headless")
+    ap.add_argument("--height", type=int, default=WIN_SIZE[1], help="Alto de render en modo headless")
+    ap.add_argument("--scale", type=float, default=0.75, help="Escala de nubes en modo headless (sin temporal)")
+    ap.add_argument("--no-temporal", action="store_true", help="Desactiva reproyección temporal Bayer 2x2 en headless")
+    ap.add_argument("--metrics-out", type=str, help="Ruta JSON donde guardar métricas de diagnóstico headless")
+    ap.add_argument("--capture-out", type=str, help="Ruta PNG donde guardar captura de referencia headless")
     args = ap.parse_args()
 
     static_path, live_path = args.static_npz, args.live_npz
@@ -2280,6 +2620,44 @@ def main() -> None:
     now = fixed_base_dt if fixed_base_dt is not None else datetime.now(TZ_EC)
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     hour_offset = 0.0 if args.hora is None else (midnight + timedelta(hours=args.hora) - now).total_seconds() / 3600.0
+
+    if args.headless:
+        when_fixed = now + timedelta(hours=hour_offset)
+        res = run_headless(
+            static_path=static_path,
+            live_path=live_path,
+            when=when_fixed,
+            steps=args.steps,
+            render_frames=args.render_frames,
+            size=(args.width, args.height),
+            scale=args.scale,
+            temporal=not args.no_temporal,
+            metrics_out=args.metrics_out,
+            capture_out=args.capture_out,
+        )
+        d = res["diagnostics"]
+        t = res["timing"]
+        print(f"[Headless] Renderer: {res['meta']['gl_renderer']} | {res['meta']['gl_version']}")
+        print(
+            f"[Headless] {args.steps} pasos: {t['step_ms_mean']:.2f} ms/paso "
+            f"(med {t['step_ms_median']:.2f}, p95 {t['step_ms_p95']:.2f}) | "
+            f"Render: {t['render_ms_mean']:.1f} ms ({t['render_fps']:.2f} FPS)"
+            if t["render_ms_mean"] is not None else
+            f"[Headless] {args.steps} pasos: {t['step_ms_mean']:.2f} ms/paso"
+        )
+        print(
+            f"[Métricas] max|w|={d['max_abs_w_ms']:.4f} m/s | "
+            f"div L2={d['divergence']['l2_s_inv']:.4e} s^-1, max={d['divergence']['max_abs_s_inv']:.4e} s^-1 | "
+            f"q_tot={d['water']['total']['mean_gkg']:.4f} g/kg "
+            f"(qv={d['water']['qv']['mean_gkg']:.4f}, qc={d['water']['qc']['mean_gkg']:.4f}, "
+            f"qi={d['water']['qi']['mean_gkg']:.4f}, qr={d['water']['qr']['mean_gkg']:.4f}) | "
+            f"Cob SimB/M={100*d['coverage']['sim_cover_low']:.1f}/{100*d['coverage']['sim_cover_mid']:.1f}%"
+        )
+        if args.metrics_out:
+            print(f"[Headless] Métricas guardadas en {args.metrics_out}")
+        if args.capture_out:
+            print(f"[Headless] Captura guardada en {args.capture_out}")
+        return
 
     pygame.init()
     for attr, val in (
