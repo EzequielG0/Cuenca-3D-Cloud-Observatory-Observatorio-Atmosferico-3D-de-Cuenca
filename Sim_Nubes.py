@@ -310,6 +310,35 @@ def ensure_npz_exist(
         subprocess.run([sys.executable, PIPELINE_SCRIPT], check=True)
 
 
+def describe_npz_age(path: str, d=None, now_utc: datetime | None = None) -> tuple[float | None, str]:
+    """Fase 6.5: Calcula la antigüedad [min] de un .npz usando generated_utc / goes_c13_time_utc / mtime."""
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    ts_utc = None
+    source_lbl = "mtime"
+    if d is not None:
+        for key in ("goes_c13_time_utc", "generated_utc"):
+            if key in d:
+                raw = str(d[key].item() if hasattr(d[key], "item") else d[key]).strip()
+                if raw:
+                    try:
+                        s = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+                        dt = datetime.fromisoformat(s)
+                        ts_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+                        source_lbl = key
+                        break
+                    except ValueError:
+                        pass
+    if ts_utc is None and os.path.exists(path):
+        ts_utc = datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc)
+    if ts_utc is None:
+        return None, "desconocida"
+    age_min = (now_utc - ts_utc).total_seconds() / 60.0
+    if abs(age_min) < 120.0:
+        return age_min, f"{age_min:.0f} min ({source_lbl})"
+    return age_min, f"{age_min / 60.0:.1f} h ({source_lbl})"
+
+
 def load_static_gis(path: str = STATIC_NPZ) -> tuple[np.ndarray, np.ndarray, float, float]:
     d = np.load(path)
     h_agl = d["elevation_agl"].astype(np.float32)
@@ -350,8 +379,16 @@ def load_live_atmos(valley_asl: float, path: str = LIVE_NPZ) -> AtmosDataset:
     valid_hi = hm & (cth_agl > 6200.0)
     cirrus_alt = float(np.clip(np.nanmedian(cth_agl[valid_hi]), 7200.0, 10_500.0)) if valid_hi.any() else 8600.0
 
+    is_synth = "SYNTHETIC" in goes_file.upper()
+    age_min, age_desc = describe_npz_age(path, d)
+    schema_v = int(d["schema_ver"]) if "schema_ver" in d else 2
+    tag_src = "Sintético" if is_synth else "Live"
+    print(f"[Datos][{tag_src}] {os.path.basename(path)} (v{schema_v}) | Antigüedad: {age_desc}")
+    if (not is_synth) and (age_min is not None) and (age_min > 60.0):
+        print(f"[Datos][Aviso] {os.path.basename(path)} tiene {age_min:.0f} min (>60 min); considera ejecutar --refresh.")
+
     return AtmosDataset(
-        stamp=stamp, source="GOES19+OM", goes_file=goes_file,
+        stamp=stamp, source="GOES19+OM(NWP)", goes_file=goes_file,
         z_agl=d["z_agl_m"].astype(np.float64), p_hpa=d["p_hpa"].astype(np.float64),
         t_c=d["t_c"].astype(np.float64), td_c=d["td_c"].astype(np.float64),
         rh_pct=d["rh_pct"].astype(np.float64),

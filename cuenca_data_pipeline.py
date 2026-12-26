@@ -23,21 +23,32 @@ import argparse
 import io
 import math
 import os
+import re
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
-import h5py
+try:
+    import h5py
+except ImportError:
+    h5py = None
 import matplotlib.pyplot as plt
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LightSource, Normalize
 from matplotlib.patches import Rectangle
 import numpy as np
-import rasterio
+try:
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_bounds
+    from rasterio.warp import reproject
+except ImportError:
+    rasterio = None
+    Resampling = None
+    from_bounds = None
+    reproject = None
 from pyproj import Transformer
-from rasterio.enums import Resampling
-from rasterio.transform import from_bounds
-from rasterio.warp import reproject
 from scipy.interpolate import RegularGridInterpolator
 import requests
 
@@ -60,7 +71,30 @@ DX_M = SPAN_M / GRID_N
 REG_SPAN_M = 240_000.0   # Contexto mesoescalar GOES-19: 240 km × 240 km
 REG_N = 240              # 1 km/píxel
 
-SCHEMA_VER = 2
+SCHEMA_VER = 3
+# Fase 6.5 / 6.6: umbrales documentados de frescura, desfase GOES y reintentos HTTP
+MAX_GOES_SKEW_MIN = 20.0   # min; cadencia Full Disk GOES-19 = 10 min (desfase > 20 min rechaza auxiliar)
+WARN_GOES_AGE_MIN = 45.0   # min; aviso si el producto GOES más reciente supera 45 min
+MAX_GOES_AGE_MIN = 180.0   # min; rechazo en modo estricto o degradación con alerta
+HTTP_MAX_RETRIES = 3       # intentos totales ante errores transitorios (red, 429, 5xx)
+HTTP_BACKOFF_BASE_S = 1.0  # s; espera exponencial 1s, 2s, 4s
+
+# Parámetros nominales GRS80 / GOES-19 East (-75.2° W) para evaluación offline de paralaje
+GOES19_DEFAULT_PROJ = {
+    "semi_major_axis": 6378137.0,
+    "semi_minor_axis": 6356752.31414,
+    "perspective_point_height": 35786023.0,
+    "longitude_of_projection_origin": -75.2,
+}
+
+# Especificaciones físicas por variable GOES-19 ABI L2 (unidades esperadas, rango válido, DQF)
+GOES_PRODUCT_SPECS = {
+    "CMI": {"units": ("k", "kelvin"), "valid_range": (160.0, 340.0), "dqf_var": "DQF", "dqf_good": (0,)},
+    "HT":  {"units": ("m", "meter", "meters"), "valid_range": (0.0, 22000.0), "dqf_var": "DQF", "dqf_good": (0,)},
+    "BCM": {"units": ("1", "", "none", "dimensionless"), "valid_range": (0.0, 1.0), "dqf_var": "DQF", "dqf_good": (0,)},
+    "COD": {"units": ("1", "", "none", "dimensionless"), "valid_range": (0.0, 160.0), "dqf_var": "DQF", "dqf_good": (0,)},
+}
+
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_NPZ = os.path.join(OUT_DIR, "cuenca_static_gis.npz")
 LIVE_NPZ = os.path.join(OUT_DIR, "cuenca_live_atmos.npz")
@@ -103,7 +137,7 @@ def build_utm_grid(span_m: float, n: int) -> dict:
     xmin, xmax = cx - half, cx + half
     ymin, ymax = cy - half, cy + half
     dx = span_m / n
-    dst_transform = from_bounds(xmin, ymin, xmax, ymax, n, n)
+    dst_transform = from_bounds(xmin, ymin, xmax, ymax, n, n) if from_bounds is not None else None
 
     xs_utm = xmin + (np.arange(n, dtype=np.float64) + 0.5) * dx
     ys_utm = ymax - (np.arange(n, dtype=np.float64) + 0.5) * dx
@@ -129,6 +163,81 @@ def landmarks_km(grid: dict) -> list[tuple[str, float, float]]:
         x, y = to_utm.transform(lo, la)
         out.append((name, (x - grid["cx"]) / 1000.0, (y - grid["cy"]) / 1000.0))
     return out
+
+
+def verify_grid_orientation(grid: dict) -> dict:
+    """Fase 6.8: Verifica orientación de malla (fila 0 = Norte, col 0 = Oeste)
+    usando gradientes lat/lon y cuadrantes relativos de los hitos conocidos de Cuenca.
+    """
+    lat = np.asarray(grid["lat"], dtype=np.float64)
+    lon = np.asarray(grid["lon"], dtype=np.float64)
+    dlat_drow = float(np.mean(np.diff(lat, axis=0)))
+    dlon_dcol = float(np.mean(np.diff(lon, axis=1)))
+    if not (dlat_drow < 0.0 and dlon_dcol > 0.0):
+        raise ValueError(
+            f"Orientación de malla inválida: dlat/drow={dlat_drow:.3e} (esperado <0), "
+            f"dlon/dcol={dlon_dcol:.3e} (esperado >0)."
+        )
+
+    lm = {name: (xk, yk) for name, xk, yk in landmarks_km(grid)}
+    # yk = (y_utm - cy)/1000 (+Norte); xk = (x_utm - cx)/1000 (+Este)
+    cx_k, cy_k = lm["Cuenca"]
+    checks = {
+        "turi_south_of_cuenca": lm["Turi"][1] < cy_k,
+        "llaviucu_nw_of_cuenca": (lm["Llaviucu"][0] < cx_k) and (lm["Llaviucu"][1] > cy_k),
+        "azogues_ne_of_cuenca": (lm["Azogues"][0] > cx_k) and (lm["Azogues"][1] > cy_k),
+    }
+    if not all(checks.values()):
+        raise ValueError(f"Verificación de hitos falló: {checks} | landmarks={lm}")
+    return {"dlat_drow": dlat_drow, "dlon_dcol": dlon_dcol, "checks": checks, "landmarks_km": lm}
+
+
+def atomic_savez_compressed(path: str, **arrays) -> None:
+    """Fase 6.7: Escritura atómica de .npz mediante archivo temporal + fsync + os.replace."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".npz", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez_compressed(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _http_get_with_retry(
+    url: str,
+    params: dict | None = None,
+    timeout: float = 15.0,
+    max_retries: int = HTTP_MAX_RETRIES,
+    backoff_base: float = HTTP_BACKOFF_BASE_S,
+    sleep_fn=time.sleep,
+    get_fn=requests.get,
+) -> requests.Response:
+    """Fase 6.6: Petición HTTP GET con reintentos y backoff exponencial ante fallos transitorios."""
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(max_retries))):
+        try:
+            resp = get_fn(url, params=params, timeout=timeout)
+            if resp.status_code in (429, 500, 502, 503, 504):
+                raise requests.HTTPError(f"HTTP {resp.status_code} transitorio en {url}", response=resp)
+            resp.raise_for_status()
+            return resp
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_retries:
+                delay = backoff_base * (2 ** attempt)
+                sleep_fn(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 # =============================================================================
@@ -158,7 +267,9 @@ def _worldcover_tile_urls(bounds_wgs: tuple[float, float, float, float]) -> list
 
 
 def _stream_cog_mosaic(urls: list[str], bounds_utm: tuple[float, float, float, float],
-                       out_n: int, dtype, nodata, resampling: Resampling) -> np.ndarray:
+                       out_n: int, dtype, nodata, resampling) -> np.ndarray:
+    if rasterio is None or from_bounds is None:
+        raise ImportError("rasterio es necesario para descargar COG (Copernicus DEM / ESA WorldCover).")
     dst_tf = from_bounds(*bounds_utm, out_n, out_n)
     out = np.full((out_n, out_n), nodata, dtype=dtype)
     env_opts = {
@@ -286,8 +397,9 @@ def build_or_load_static_gis(grid: dict, rebuild: bool = False) -> dict:
         "lat": grid["lat"],
         "lon": grid["lon"],
         "span_m": np.float32(SPAN_M),
+        "generated_utc": np.array(datetime.now(timezone.utc).isoformat()),
     }
-    np.savez_compressed(STATIC_NPZ, **static)
+    atomic_savez_compressed(STATIC_NPZ, **static)
     print(
         f"[GIS] Guardado {STATIC_NPZ} en {time.perf_counter()-t0:.1f} s | "
         f"Valle: {valley_asl:.0f} m ASL | Cima máx: {dem_asl.max():.0f} m ASL | "
@@ -383,19 +495,30 @@ def fetch_open_meteo_profile(
     if payload is not None:
         data = payload
     else:
-        resp = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=10.0)
-        resp.raise_for_status()
+        resp = _http_get_with_retry("https://api.open-meteo.com/v1/forecast", params=params, timeout=10.0)
         data = resp.json()
+    if not isinstance(data, dict) or "current" not in data or "hourly" not in data:
+        raise ValueError("Respuesta Open-Meteo corrupta: faltan claves 'current' u 'hourly'.")
     cur, hr = data["current"], data["hourly"]
 
     def p_hr(k: str) -> float | None:
         arr = hr.get(k)
-        return float(arr[h_idx]) if isinstance(arr, list) and len(arr) > h_idx and arr[h_idx] is not None else None
+        if not (isinstance(arr, list) and len(arr) > h_idx and arr[h_idx] is not None):
+            return None
+        val = float(arr[h_idx])
+        return val if math.isfinite(val) else None
 
     t0 = float(cur["temperature_2m"])
     rh0 = float(cur["relative_humidity_2m"])
     p0 = float(cur["surface_pressure"])
     w10s, w10d = float(cur["wind_speed_10m"]), float(cur["wind_direction_10m"])
+    if not all(math.isfinite(v) for v in (t0, rh0, p0, w10s, w10d)):
+        raise ValueError("Datos superficiales Open-Meteo contienen NaN/Inf.")
+    if not (-60.0 <= t0 <= 55.0 and 0.0 <= rh0 <= 105.0 and 400.0 <= p0 <= 1080.0 and 0.0 <= w10s <= 120.0):
+        raise ValueError(
+            f"Datos superficiales Open-Meteo fuera de rango físico: "
+            f"T={t0}°C, HR={rh0}%, p={p0} hPa, w10={w10s} m/s."
+        )
 
     z_asl_list, p_list, t_list, rh_list = [valley_asl], [p0], [t0], [rh0]
     u_list = [-w10s * math.sin(math.radians(w10d))]
@@ -410,6 +533,8 @@ def fetch_open_meteo_profile(
         ws = p_hr(f"wind_speed_{p_lvl}hPa")
         wd = p_hr(f"wind_direction_{p_lvl}hPa")
         if None in (gh, tc, rh, ws, wd) or gh <= valley_asl + 80.0:
+            continue
+        if not (-95.0 <= tc <= 55.0 and 0.0 <= rh <= 105.0 and 0.0 <= ws <= 150.0 and 0.0 <= gh <= 25000.0):
             continue
         iso_levels.append((gh, float(p_lvl), tc, rh, ws, wd))
 
@@ -541,16 +666,50 @@ fetch_open_meteo_sounding = fetch_open_meteo_profile
 # =============================================================================
 
 GOES_BUCKET = "https://noaa-goes19.s3.amazonaws.com"
+_GOES_TIME_RE = re.compile(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})")
 
 
-def _find_latest_goes_key(product: str, must_contain: str = "", lookback_hours: int = 3) -> str | None:
-    now_utc = datetime.now(timezone.utc)
+def parse_goes_filename_time_utc(fname: str) -> datetime | None:
+    """Extrae la marca temporal UTC de inicio de escaneo (_sYYYYJJJHHMMSS) de un archivo GOES-R."""
+    m = _GOES_TIME_RE.search(str(fname))
+    if not m:
+        return None
+    year, doy, hh, mm, ss = (int(g) for g in m.groups())
+    try:
+        base = datetime(year, 1, 1, tzinfo=timezone.utc) + timedelta(days=doy - 1)
+        return base.replace(hour=hh, minute=mm, second=ss)
+    except ValueError:
+        return None
+
+
+def _parse_iso_utc(text: str | bytes | None) -> datetime | None:
+    if text is None:
+        return None
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="ignore")
+    s = str(text).strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _find_latest_goes_key(product: str, must_contain: str = "", lookback_hours: int = 3,
+                          now_utc: datetime | None = None) -> str | None:
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
     ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
     for dh in range(lookback_hours + 1):
         t = now_utc - timedelta(hours=dh)
         prefix = f"{product}/{t.year:04d}/{t.timetuple().tm_yday:03d}/{t.hour:02d}/"
-        r = requests.get(GOES_BUCKET, params={"list-type": "2", "prefix": prefix}, timeout=10.0)
-        if r.status_code != 200:
+        try:
+            r = _http_get_with_retry(GOES_BUCKET, params={"list-type": "2", "prefix": prefix}, timeout=10.0)
+        except Exception:
             continue
         root = ET.fromstring(r.content)
         keys = [
@@ -594,7 +753,64 @@ def _unpack_h5_slice(ds, slc=None) -> np.ndarray:
     return arr
 
 
-def _latlon_to_goes_rad(lat_deg: np.ndarray, lon_deg: np.ndarray, proj_attrs) -> tuple[np.ndarray, np.ndarray]:
+def _validate_and_clean_goes_array(
+    arr: np.ndarray,
+    attrs,
+    var_name: str,
+    dqf_arr: np.ndarray | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Fase 6.6: Valida unidades, rangos físicos y bandera de calidad DQF de un producto GOES-19."""
+    spec = GOES_PRODUCT_SPECS.get(var_name)
+    out = np.asarray(arr, dtype=np.float64).copy()
+    units_raw = attrs.get("units", "")
+    if isinstance(units_raw, bytes):
+        units_raw = units_raw.decode("utf-8", errors="ignore")
+    units_norm = str(units_raw).strip().lower()
+
+    converted = False
+    if spec is not None and units_norm:
+        if var_name == "CMI" and units_norm in ("c", "degc", "celsius", "°c"):
+            out = out + 273.15
+            converted = True
+        elif var_name == "HT" and units_norm in ("km", "kilometer", "kilometers"):
+            out = out * 1000.0
+            converted = True
+        elif units_norm not in spec["units"]:
+            raise ValueError(f"Unidades incompatibles para {var_name}: '{units_raw}' (esperadas {spec['units']}).")
+
+    dqf_valid_frac = 1.0
+    if dqf_arr is not None:
+        dqf = np.asarray(dqf_arr)
+        good_codes = spec["dqf_good"] if spec is not None else (0,)
+        dqf_ok = np.isfinite(dqf) & np.isin(np.rint(dqf).astype(np.int64, copy=False), good_codes)
+        dqf_valid_frac = float(np.mean(dqf_ok))
+        out[~dqf_ok] = np.nan
+
+    out_of_range = 0
+    if spec is not None:
+        lo, hi = spec["valid_range"]
+        bad = np.isfinite(out) & ((out < lo) | (out > hi))
+        out_of_range = int(np.sum(bad))
+        out[bad] = np.nan
+
+    return out, {
+        "units": str(units_raw),
+        "units_converted": converted,
+        "dqf_valid_frac": dqf_valid_frac,
+        "out_of_range_pixels": out_of_range,
+        "finite_frac": float(np.mean(np.isfinite(out))),
+    }
+
+
+def _latlon_to_goes_rad(
+    lat_deg: np.ndarray,
+    lon_deg: np.ndarray,
+    proj_attrs,
+    elev_m: np.ndarray | float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Proyecta (lat, lon, elev_m) a ángulos de escaneo GOES-R (x_rad, y_rad).
+    Con elev_m = 0 coincide con el elipsoide GRS80 (PUG); con elev_m = CTH_ASL corrige paralaje 3D.
+    """
     r_eq = float(np.asarray(proj_attrs["semi_major_axis"]).ravel()[0])
     r_pol = float(np.asarray(proj_attrs["semi_minor_axis"]).ravel()[0])
     h_persp = float(np.asarray(proj_attrs["perspective_point_height"]).ravel()[0])
@@ -602,45 +818,98 @@ def _latlon_to_goes_rad(lat_deg: np.ndarray, lon_deg: np.ndarray, proj_attrs) ->
 
     H = r_eq + h_persp
     e2 = (r_eq * r_eq - r_pol * r_pol) / (r_eq * r_eq)
-    phi = np.radians(lat_deg.astype(np.float64))
-    lam = np.radians(lon_deg.astype(np.float64))
-    phi_c = np.arctan((r_pol * r_pol) / (r_eq * r_eq) * np.tan(phi))
-    r_c = r_pol / np.sqrt(1.0 - e2 * np.cos(phi_c) ** 2)
+    phi = np.radians(np.asarray(lat_deg, dtype=np.float64))
+    lam = np.radians(np.asarray(lon_deg, dtype=np.float64))
+    h = np.asarray(elev_m, dtype=np.float64)
 
-    sx = H - r_c * np.cos(phi_c) * np.cos(lam - lon_0)
-    sy = -r_c * np.cos(phi_c) * np.sin(lam - lon_0)
-    sz = r_c * np.sin(phi_c)
+    sin_phi = np.sin(phi)
+    cos_phi = np.cos(phi)
+    N_phi = r_eq / np.sqrt(1.0 - e2 * sin_phi * sin_phi)
+    X = (N_phi + h) * cos_phi * np.cos(lam - lon_0)
+    Y = (N_phi + h) * cos_phi * np.sin(lam - lon_0)
+    Z = (N_phi * (1.0 - e2) + h) * sin_phi
+
+    sx = H - X
+    sy = -Y
+    sz = Z
     return np.arcsin(-sy / np.sqrt(sx * sx + sy * sy + sz * sz)), np.arctan(sz / sx)
 
 
-def fetch_goes19_dual(product: str, var_name: str, local_grid: dict, reg_grid: dict,
-                      must_contain: str = "", linear: bool = True) -> tuple[np.ndarray | None, np.ndarray | None, str]:
-    """Descarga el NetCDF4 una sola vez y proyecta tanto a Cuenca (40 km) como al contexto regional (240 km)."""
-    key = _find_latest_goes_key(product, must_contain=must_contain)
-    if key is None:
-        return None, None, "no_encontrado"
+def compute_parallax_shift_m(
+    lat_deg: float = LAT,
+    lon_deg: float = LON,
+    height_asl_m: float = 10_000.0,
+    proj_attrs: dict | None = None,
+) -> tuple[float, float, float]:
+    """Fase 6.8: Calcula el desplazamiento aparente de paralaje (dx_este_m, dy_norte_m, total_m)
+    de una nube a altura height_asl_m vista desde GOES-19 respecto a su proyección en el elipsoide.
+    """
+    pa = GOES19_DEFAULT_PROJ if proj_attrs is None else proj_attrs
+    r_eq = float(np.asarray(pa["semi_major_axis"]).ravel()[0])
+    r_pol = float(np.asarray(pa["semi_minor_axis"]).ravel()[0])
+    h_persp = float(np.asarray(pa["perspective_point_height"]).ravel()[0])
+    lon_0 = math.radians(float(np.asarray(pa["longitude_of_projection_origin"]).ravel()[0]))
 
-    fname = os.path.basename(key)
-    print(f"[GOES-19] Descargando {product}: {fname}")
-    r = requests.get(f"{GOES_BUCKET}/{key}", timeout=25.0)
-    r.raise_for_status()
+    H = r_eq + h_persp
+    e2 = (r_eq * r_eq - r_pol * r_pol) / (r_eq * r_eq)
+    phi = math.radians(lat_deg)
+    lam = math.radians(lon_deg)
+    sin_p, cos_p = math.sin(phi), math.cos(phi)
+    N = r_eq / math.sqrt(1.0 - e2 * sin_p * sin_p)
 
-    with h5py.File(io.BytesIO(r.content), "r") as f:
-        x_rad_1d = _unpack_h5_slice(f["x"])
-        y_rad_1d = _unpack_h5_slice(f["y"])
-        proj_attrs = f["goes_imager_projection"].attrs
+    # Vector desde la nube (a altura h) hacia el satélite (H, 0, 0) en ECEF centrado en lon_0
+    dl = lam - lon_0
+    cx = (N + height_asl_m) * cos_p * math.cos(dl)
+    cy = (N + height_asl_m) * cos_p * math.sin(dl)
+    cz = (N * (1.0 - e2) + height_asl_m) * sin_p
+    vx, vy, vz = H - cx, -cy, -cz
 
-        xr_reg, yr_reg = _latlon_to_goes_rad(reg_grid["lat"], reg_grid["lon"], proj_attrs)
-        xr_loc, yr_loc = _latlon_to_goes_rad(local_grid["lat"], local_grid["lon"], proj_attrs)
+    # Base local ENU en (phi, dl)
+    e_hat = (-math.sin(dl), math.cos(dl), 0.0)
+    n_hat = (-sin_p * math.cos(dl), -sin_p * math.sin(dl), cos_p)
+    u_hat = (cos_p * math.cos(dl), cos_p * math.sin(dl), sin_p)
 
-        # Ventana que abarca todo el dominio regional (240 km)
-        ix = np.where((x_rad_1d >= xr_reg.min() - 0.0005) & (x_rad_1d <= xr_reg.max() + 0.0005))[0]
-        iy = np.where((y_rad_1d >= yr_reg.min() - 0.0005) & (y_rad_1d <= yr_reg.max() + 0.0005))[0]
-        ix0, ix1 = max(int(ix[0]) - 3, 0), min(int(ix[-1]) + 4, len(x_rad_1d))
-        iy0, iy1 = max(int(iy[0]) - 3, 0), min(int(iy[-1]) + 4, len(y_rad_1d))
+    v_e = vx * e_hat[0] + vy * e_hat[1] + vz * e_hat[2]
+    v_n = vx * n_hat[0] + vy * n_hat[1] + vz * n_hat[2]
+    v_u = vx * u_hat[0] + vy * u_hat[1] + vz * u_hat[2]
+    # La línea de visión desde el satélite pasa por la nube y corta el elipsoide en sentido opuesto a (v_e, v_n)
+    dx_east_m = -height_asl_m * (v_e / max(v_u, 1e-6))
+    dy_north_m = -height_asl_m * (v_n / max(v_u, 1e-6))
+    return dx_east_m, dy_north_m, math.hypot(dx_east_m, dy_north_m)
 
-        sub_data = _unpack_h5_slice(f[var_name], (slice(iy0, iy1), slice(ix0, ix1)))
-        sub_x, sub_y = x_rad_1d[ix0:ix1], y_rad_1d[iy0:iy1]
+
+def _decode_goes_h5_file(
+    f,
+    fname: str,
+    var_name: str,
+    local_grid: dict,
+    reg_grid: dict,
+    linear: bool = True,
+    elev_loc_m: np.ndarray | float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Decodifica un objeto HDF5/NetCDF4 abierto de GOES-19, valida DQF/unidades/rangos y proyecta."""
+    if var_name not in f or "x" not in f or "y" not in f or "goes_imager_projection" not in f:
+        raise ValueError(f"Archivo GOES {fname} corrupto o incompleto (falta {var_name}/x/y/proyección).")
+    x_rad_1d = _unpack_h5_slice(f["x"])
+    y_rad_1d = _unpack_h5_slice(f["y"])
+    proj_attrs = dict(f["goes_imager_projection"].attrs)
+    scan_utc = _parse_iso_utc(f.attrs.get("time_coverage_start")) or parse_goes_filename_time_utc(fname)
+
+    xr_reg, yr_reg = _latlon_to_goes_rad(reg_grid["lat"], reg_grid["lon"], proj_attrs, elev_m=0.0)
+    xr_loc, yr_loc = _latlon_to_goes_rad(local_grid["lat"], local_grid["lon"], proj_attrs, elev_m=elev_loc_m)
+
+    ix = np.where((x_rad_1d >= xr_reg.min() - 0.0005) & (x_rad_1d <= xr_reg.max() + 0.0005))[0]
+    iy = np.where((y_rad_1d >= yr_reg.min() - 0.0005) & (y_rad_1d <= yr_reg.max() + 0.0005))[0]
+    if len(ix) == 0 or len(iy) == 0:
+        raise ValueError(f"Dominio de Cuenca fuera de la cobertura espacial de {fname}.")
+    ix0, ix1 = max(int(ix[0]) - 3, 0), min(int(ix[-1]) + 4, len(x_rad_1d))
+    iy0, iy1 = max(int(iy[0]) - 3, 0), min(int(iy[-1]) + 4, len(y_rad_1d))
+
+    slc = (slice(iy0, iy1), slice(ix0, ix1))
+    sub_raw = _unpack_h5_slice(f[var_name], slc)
+    sub_dqf = _unpack_h5_slice(f["DQF"], slc) if "DQF" in f else None
+    sub_data, val_meta = _validate_and_clean_goes_array(sub_raw, f[var_name].attrs, var_name, sub_dqf)
+    sub_x, sub_y = x_rad_1d[ix0:ix1], y_rad_1d[iy0:iy1]
 
     if sub_y[0] > sub_y[-1]:
         sub_y = sub_y[::-1]
@@ -657,39 +926,185 @@ def fetch_goes19_dual(product: str, var_name: str, local_grid: dict, reg_grid: d
             return np.where(np.isfinite(out_lin), out_lin, out_nn).astype(np.float32)
         return out_nn.astype(np.float32)
 
-    return interp_grid(xr_loc, yr_loc, local_grid["n"]), interp_grid(xr_reg, yr_reg, reg_grid["n"]), fname
+    meta = {
+        "file": fname,
+        "time_utc": scan_utc.isoformat() if scan_utc is not None else "",
+        "proj_attrs": {k: float(np.asarray(v).ravel()[0]) for k, v in proj_attrs.items()
+                       if k in GOES19_DEFAULT_PROJ},
+        **val_meta,
+    }
+    return interp_grid(xr_loc, yr_loc, local_grid["n"]), interp_grid(xr_reg, yr_reg, reg_grid["n"]), meta
 
 
-def retrieve_cuenca_clouds_from_goes(static: dict, sounding: dict, local_grid: dict, reg_grid: dict) -> dict:
-    sol_el = solar_elevation_deg(datetime.now(timezone.utc))
-    tb_loc, tb_reg, f_c13 = fetch_goes19_dual("ABI-L2-CMIPF", "CMI", local_grid, reg_grid, must_contain="C13_", linear=True)
-    ht_loc, ht_reg, f_acha = fetch_goes19_dual("ABI-L2-ACHAF", "HT", local_grid, reg_grid, linear=True)
-    bcm_loc, bcm_reg, f_acm = fetch_goes19_dual("ABI-L2-ACMF", "BCM", local_grid, reg_grid, linear=False)
+def _decode_goes_h5_bytes(
+    raw_or_h5,
+    fname: str,
+    var_name: str,
+    local_grid: dict,
+    reg_grid: dict,
+    linear: bool = True,
+    elev_loc_m: np.ndarray | float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    if isinstance(raw_or_h5, (bytes, bytearray, memoryview)):
+        if h5py is None:
+            raise ImportError("h5py es necesario para leer archivos binarios NetCDF4/HDF5 de GOES-19.")
+        with h5py.File(io.BytesIO(raw_or_h5), "r") as f:
+            return _decode_goes_h5_file(f, fname, var_name, local_grid, reg_grid, linear=linear, elev_loc_m=elev_loc_m)
+    return _decode_goes_h5_file(raw_or_h5, fname, var_name, local_grid, reg_grid, linear=linear, elev_loc_m=elev_loc_m)
 
-    cod_loc, f_cod = (None, "noche")
+
+def fetch_goes19_dual(
+    product: str,
+    var_name: str,
+    local_grid: dict,
+    reg_grid: dict,
+    must_contain: str = "",
+    linear: bool = True,
+    now_utc: datetime | None = None,
+    goes_loader=None,
+    elev_loc_m: np.ndarray | float = 0.0,
+) -> tuple[np.ndarray | None, np.ndarray | None, dict]:
+    """Descarga (o carga vía goes_loader offline) un NetCDF4 GOES-19, valida DQF/rangos y proyecta."""
+    empty_meta = {"file": "no_encontrado", "time_utc": "", "dqf_valid_frac": 0.0, "finite_frac": 0.0}
+    try:
+        if goes_loader is not None:
+            loaded = goes_loader(product, var_name, must_contain)
+            if loaded is None:
+                return None, None, empty_meta
+            fname, raw_bytes = loaded
+        else:
+            key = _find_latest_goes_key(product, must_contain=must_contain, now_utc=now_utc)
+            if key is None:
+                return None, None, empty_meta
+            fname = os.path.basename(key)
+            print(f"[GOES-19] Descargando {product}: {fname}")
+            r = _http_get_with_retry(f"{GOES_BUCKET}/{key}", timeout=25.0)
+            raw_bytes = r.content
+        return _decode_goes_h5_bytes(raw_bytes, fname, var_name, local_grid, reg_grid,
+                                     linear=linear, elev_loc_m=elev_loc_m)
+    except Exception as exc:
+        print(f"[GOES-19][Aviso] Fallo recuperando/validando {product} ({var_name}): {exc}")
+        return None, None, {**empty_meta, "file": "error", "error": str(exc)}
+
+
+def _degraded_no_goes(local_n: int, reg_n: int, sol_el: float, reason: str,
+                      px5: float, px12: float) -> dict:
+    print(f"[GOES-19][Degradado] {reason} -> continuando solo con perfil NWP Open-Meteo.")
+    z_loc = np.zeros((local_n, local_n), dtype=np.float32)
+    nan_loc = np.full((local_n, local_n), np.nan, dtype=np.float32)
+    nan_reg = np.full((reg_n, reg_n), np.nan, dtype=np.float32)
+    return {
+        "goes_available": np.bool_(False),
+        "goes_c13_file": "no_disponible", "goes_acha_file": "no_disponible",
+        "goes_acm_file": "no_disponible", "goes_cod_file": "no_disponible",
+        "goes_c13_time_utc": "", "goes_acha_time_utc": "",
+        "goes_acm_time_utc": "", "goes_cod_time_utc": "",
+        "goes_max_skew_min": np.float32(np.nan),
+        "goes_age_min": np.float32(np.nan),
+        "goes_stale_warning": np.bool_(True),
+        "goes_parallax_shift_5km_m": np.float32(px5),
+        "goes_parallax_shift_12km_m": np.float32(px12),
+        "goes_parallax_applied": np.bool_(False),
+        "solar_el_deg": np.float32(sol_el),
+        "goes_tb_k": nan_loc, "goes_tb_reg_k": nan_reg,
+        "goes_ht_reg_asl_m": nan_reg,
+        "goes_bcm_reg": np.zeros((reg_n, reg_n), dtype=np.float32),
+        "goes_delta_t_k": z_loc,
+        "goes_cloud_mask": z_loc,
+        "goes_low_mid_mask": z_loc,
+        "goes_high_mask": z_loc,
+        "goes_cth_asl_m": nan_loc,
+        "goes_cth_agl_m": nan_loc,
+        "goes_tau_opt": z_loc,
+    }
+
+
+def retrieve_cuenca_clouds_from_goes(
+    static: dict,
+    sounding: dict,
+    local_grid: dict,
+    reg_grid: dict,
+    now_utc: datetime | None = None,
+    goes_loader=None,
+    strict_age: bool = False,
+    apply_parallax: bool = True,
+) -> dict:
+    if now_utc is None:
+        now_utc = datetime.now(timezone.utc)
+    sol_el = solar_elevation_deg(now_utc)
+    _, _, px5 = compute_parallax_shift_m(LAT, LON, 5000.0)
+    _, _, px12 = compute_parallax_shift_m(LAT, LON, 12000.0)
+
+    elev_surface = static["elevation_asl"] if apply_parallax else 0.0
+    tb_loc, tb_reg, m_c13 = fetch_goes19_dual(
+        "ABI-L2-CMIPF", "CMI", local_grid, reg_grid, must_contain="C13_",
+        linear=True, now_utc=now_utc, goes_loader=goes_loader, elev_loc_m=elev_surface,
+    )
+    if tb_loc is None or not np.isfinite(tb_loc).any():
+        return _degraded_no_goes(local_grid["n"], reg_grid["n"], sol_el,
+                                 "Sin datos válidos de GOES-19 Banda 13 (CMIPF C13)", px5, px12)
+
+    t_c13 = _parse_iso_utc(m_c13.get("time_utc"))
+    age_min = (now_utc - t_c13).total_seconds() / 60.0 if t_c13 is not None else float("nan")
+    stale_warn = False
+    if math.isfinite(age_min):
+        if age_min > MAX_GOES_AGE_MIN:
+            msg = f"GOES-19 C13 demasiado antiguo ({age_min:.1f} min > {MAX_GOES_AGE_MIN:.0f} min)."
+            if strict_age:
+                return _degraded_no_goes(local_grid["n"], reg_grid["n"], sol_el, msg, px5, px12)
+            print(f"[GOES-19][Aviso] {msg}")
+            stale_warn = True
+        elif age_min > WARN_GOES_AGE_MIN:
+            print(f"[GOES-19][Aviso] Datos GOES-19 atrasados ({age_min:.1f} min > {WARN_GOES_AGE_MIN:.0f} min).")
+            stale_warn = True
+
+    ht_loc, ht_reg, m_acha = fetch_goes19_dual(
+        "ABI-L2-ACHAF", "HT", local_grid, reg_grid, linear=True, now_utc=now_utc, goes_loader=goes_loader
+    )
+    bcm_loc, bcm_reg, m_acm = fetch_goes19_dual(
+        "ABI-L2-ACMF", "BCM", local_grid, reg_grid, linear=False, now_utc=now_utc, goes_loader=goes_loader
+    )
+    cod_loc, m_cod = None, {"file": "noche", "time_utc": ""}
     if sol_el > 15.0:
-        cod_loc, _, f_cod = fetch_goes19_dual("ABI-L2-CODF", "COD", local_grid, reg_grid, linear=True)
+        cod_loc, _, m_cod = fetch_goes19_dual(
+            "ABI-L2-CODF", "COD", local_grid, reg_grid, linear=True, now_utc=now_utc, goes_loader=goes_loader
+        )
 
-    if tb_loc is None:
-        raise RuntimeError("No se pudo recuperar GOES-19 Banda 13 (CMIPF C13).")
+    # Fase 6.5: exigir cercanía temporal entre productos GOES (<= MAX_GOES_SKEW_MIN respecto a C13)
+    skews_min = [0.0]
 
-    dem_agl = static["elevation_agl"]
+    def _check_skew(name: str, meta: dict, arr_loc, arr_reg=None):
+        t_p = _parse_iso_utc(meta.get("time_utc"))
+        if arr_loc is None or t_c13 is None or t_p is None:
+            return arr_loc, arr_reg, meta
+        skew = abs((t_p - t_c13).total_seconds()) / 60.0
+        if skew > MAX_GOES_SKEW_MIN:
+            print(f"[GOES-19][Aviso] {name} desfasado {skew:.1f} min respecto a C13 (> {MAX_GOES_SKEW_MIN:.0f} min) -> descartado.")
+            return None, None, {**meta, "file": f"descartado_desfase_{skew:.0f}m"}
+        skews_min.append(skew)
+        return arr_loc, arr_reg, meta
+
+    ht_loc, ht_reg, m_acha = _check_skew("ACHAF", m_acha, ht_loc, ht_reg)
+    bcm_loc, bcm_reg, m_acm = _check_skew("ACMF", m_acm, bcm_loc, bcm_reg)
+    cod_loc, _, m_cod = _check_skew("CODF", m_cod, cod_loc, None)
+    max_skew_min = float(max(skews_min))
+
     z_ref_asl = float(static.get("z_ref_asl", static["valley_asl"]))
     valley_asl = float(static["valley_asl"])
-    t_surf_clear_k = (float(sounding["t_c"][0]) + 273.15) - 0.0064 * dem_agl
+    # Referencia térmica superficial respecto a valley_asl (donde se consulta T_2m de Open-Meteo)
+    t_surf_clear_k = (float(sounding["t_c"][0]) + 273.15) - 0.0064 * (static["elevation_asl"] - valley_asl)
     delta_t_k = (t_surf_clear_k - tb_loc).astype(np.float32)
 
-    # Inversión de altura de tope desde T_b usando el sondeo térmico T(z)
     z_prof = sounding["z_asl_m"].astype(np.float64)
     t_mono = np.minimum.accumulate((sounding["t_c"] + 273.15).astype(np.float64))
     z_top_tb = np.interp(tb_loc, t_mono[::-1], z_prof[::-1]).astype(np.float32)
 
-    if bcm_loc is not None:
-        cloud_mask = ((bcm_loc >= 0.5) | (delta_t_k > 8.0)).astype(np.float32)
+    if bcm_loc is not None and np.isfinite(bcm_loc).any():
+        cloud_mask = ((np.nan_to_num(bcm_loc, nan=0.0) >= 0.5) | (delta_t_k > 8.0)).astype(np.float32)
     else:
         cloud_mask = (delta_t_k > 6.0).astype(np.float32)
 
-    if ht_loc is not None:
+    if ht_loc is not None and np.isfinite(ht_loc).any():
         valid_ht = np.isfinite(ht_loc) & (ht_loc > static["elevation_asl"] + 150.0)
         cth_asl = np.where(valid_ht, 0.55 * ht_loc + 0.45 * z_top_tb, z_top_tb)
     else:
@@ -697,7 +1112,6 @@ def retrieve_cuenca_clouds_from_goes(static: dict, sounding: dict, local_grid: d
     cth_asl = np.where(cloud_mask > 0.5, np.maximum(cth_asl, static["elevation_asl"] + 200.0), np.nan).astype(np.float32)
     cth_agl = (cth_asl - z_ref_asl).astype(np.float32)
 
-    # Separación física de capas para la simulación 3D (caja fluida <= 6.2 km vs cirros altos > 6.2 km)
     low_mid_mask = ((cloud_mask > 0.5) & (cth_agl <= 6200.0)).astype(np.float32)
     high_mask = ((cloud_mask > 0.5) & (cth_agl > 6200.0)).astype(np.float32)
 
@@ -709,18 +1123,32 @@ def retrieve_cuenca_clouds_from_goes(static: dict, sounding: dict, local_grid: d
         tau_opt = np.where(cloud_mask > 0.5, np.clip(3.2 * thick_km ** 1.3 + 0.12 * np.maximum(delta_t_k, 0.0), 0.5, 65.0), 0.0).astype(np.float32)
 
     cth_str = f"{np.nanmedian(cth_asl):.0f} m ASL" if np.isfinite(cth_asl).any() else "N/A"
+    age_str = f"{age_min:.0f} min" if math.isfinite(age_min) else "N/A"
     print(
-        f"[GOES-19] Sol: {sol_el:.1f}° | Cob. 40 km: {100*cloud_mask.mean():.1f}% "
+        f"[GOES-19] Sol: {sol_el:.1f}° | Edad: {age_str} (desfase máx {max_skew_min:.1f} min) | "
+        f"Paralaje Cuenca: {px5:.0f} m @5km / {px12:.0f} m @12km | "
+        f"Cob. 40 km: {100*cloud_mask.mean():.1f}% "
         f"(Baja/Med {100*low_mid_mask.mean():.0f}%, Alta>6.2km {100*high_mask.mean():.0f}%) | "
         f"T_b med: {np.nanmedian(tb_loc)-273.15:.1f}°C | Tope med: {cth_str}"
     )
     return {
-        "goes_c13_file": f_c13, "goes_acha_file": f_acha,
-        "goes_acm_file": f_acm, "goes_cod_file": f_cod,
+        "goes_available": np.bool_(True),
+        "goes_c13_file": m_c13["file"], "goes_acha_file": m_acha["file"],
+        "goes_acm_file": m_acm["file"], "goes_cod_file": m_cod["file"],
+        "goes_c13_time_utc": m_c13.get("time_utc", ""),
+        "goes_acha_time_utc": m_acha.get("time_utc", ""),
+        "goes_acm_time_utc": m_acm.get("time_utc", ""),
+        "goes_cod_time_utc": m_cod.get("time_utc", ""),
+        "goes_max_skew_min": np.float32(max_skew_min),
+        "goes_age_min": np.float32(age_min),
+        "goes_stale_warning": np.bool_(stale_warn),
+        "goes_parallax_shift_5km_m": np.float32(px5),
+        "goes_parallax_shift_12km_m": np.float32(px12),
+        "goes_parallax_applied": np.bool_(apply_parallax),
         "solar_el_deg": np.float32(sol_el),
         "goes_tb_k": tb_loc, "goes_tb_reg_k": tb_reg,
-        "goes_ht_reg_asl_m": ht_reg if ht_reg is not None else np.full((REG_N, REG_N), np.nan, dtype=np.float32),
-        "goes_bcm_reg": bcm_reg if bcm_reg is not None else np.zeros((REG_N, REG_N), dtype=np.float32),
+        "goes_ht_reg_asl_m": ht_reg if ht_reg is not None else np.full((reg_grid["n"], reg_grid["n"]), np.nan, dtype=np.float32),
+        "goes_bcm_reg": bcm_reg if bcm_reg is not None else np.zeros((reg_grid["n"], reg_grid["n"]), dtype=np.float32),
         "goes_delta_t_k": delta_t_k,
         "goes_cloud_mask": cloud_mask,
         "goes_low_mid_mask": low_mid_mask,
@@ -862,7 +1290,7 @@ def save_diagnostic_figure(static: dict, sounding: dict, goes: dict, local_grid:
     u_kt = sounding["u_ms"] * 1.94384
     v_kt = sounding["v_ms"] * 1.94384
     x_barbs = np.full_like(z_km, 23.0)
-    ax3.barbs(x_barbs, z_km, u_kt, v_kt, length=5.8, linewidth=0.85, color="#263238", zorder=5)
+    ax3.barbs(x_barbs, z_km, u_kt, v_kt, length=5.8, linewidth=0.85, color="#263238", flip_barb=(LAT < 0.0), zorder=5)
     ax3.text(23.0, 10.95, "Viento (kt)", ha="center", va="top", fontsize=7.5, color="#37474f")
     ax3.set_ylim(0.0, 11.1)
     ax3.set_xlim(-52.0, 29.0)
@@ -896,6 +1324,8 @@ def main() -> None:
 
     local_grid = build_utm_grid(SPAN_M, GRID_N)
     reg_grid = build_utm_grid(REG_SPAN_M, REG_N)
+    verify_grid_orientation(local_grid)
+    verify_grid_orientation(reg_grid)
 
     static = build_or_load_static_gis(local_grid, rebuild=args.rebuild)
     valley_asl = float(static["valley_asl"])
@@ -904,8 +1334,14 @@ def main() -> None:
     sounding = fetch_open_meteo_profile(valley_asl, z_ref_asl=z_ref_asl)
     goes = retrieve_cuenca_clouds_from_goes(static, sounding, local_grid, reg_grid)
 
-    np.savez_compressed(LIVE_NPZ, **{**sounding, **goes})
-    print(f"[Live] Guardado {LIVE_NPZ}")
+    live_payload = {
+        "schema_ver": np.int32(SCHEMA_VER),
+        "generated_utc": np.array(datetime.now(timezone.utc).isoformat()),
+        **sounding,
+        **goes,
+    }
+    atomic_savez_compressed(LIVE_NPZ, **live_payload)
+    print(f"[Live] Guardado atómicamente v{SCHEMA_VER}: {LIVE_NPZ}")
 
     save_diagnostic_figure(static, sounding, goes, local_grid)
 
