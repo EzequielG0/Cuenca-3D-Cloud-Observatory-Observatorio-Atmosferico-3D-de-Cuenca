@@ -260,10 +260,28 @@ def inv_normal_cdf(p: float) -> float:
     return -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0)
 
 
+# Constantes unificadas de presión de saturación (Alduchov & Eskridge 1996, J. Appl. Meteor. 35, 601-609)
+ES_A_HPA = 6.1094
+ES_B_WATER = 17.625
+ES_C_WATER = 243.04
+
+
+def es_water_hpa_np(temp_c: np.ndarray) -> np.ndarray:
+    tc = np.clip(np.asarray(temp_c, dtype=np.float64), -75.0, 55.0)
+    return ES_A_HPA * np.exp((ES_B_WATER * tc) / (tc + ES_C_WATER))
+
+
 def qsat_water_np(temp_k: np.ndarray, p_hpa: np.ndarray) -> np.ndarray:
-    tc = np.clip(temp_k - 273.15, -75.0, 55.0)
-    es = 6.1094 * np.exp((17.625 * tc) / (tc + 243.04))
-    return (EPS_GAS * es) / np.maximum(p_hpa - es, 1.5)
+    es = es_water_hpa_np(np.asarray(temp_k, dtype=np.float64) - 273.15)
+    return (EPS_GAS * es) / np.maximum(np.asarray(p_hpa, dtype=np.float64) - es, 1.5)
+
+
+def dewpoint_c_np(temp_c: np.ndarray, rh_frac: np.ndarray) -> np.ndarray:
+    """Punto de rocío [°C] como inversa exacta de es_water_hpa_np (Alduchov-Eskridge 1996)."""
+    tc = np.clip(np.asarray(temp_c, dtype=np.float64), -75.0, 55.0)
+    rh = np.clip(np.asarray(rh_frac, dtype=np.float64), 0.01, 1.0)
+    gam = np.log(rh) + (ES_B_WATER * tc) / (ES_C_WATER + tc)
+    return (ES_C_WATER * gam) / np.maximum(ES_B_WATER - gam, 0.5)
 
 
 def parse_fixed_datetime(dt_str: str) -> datetime:
@@ -305,7 +323,8 @@ def load_static_gis(path: str = STATIC_NPZ) -> tuple[np.ndarray, np.ndarray, flo
 
     terrain_rgba = np.stack((h_agl, urban, water, heat_w), axis=-1).astype(np.float32)
     biomes_rgba = np.stack((forest, paramo, np.clip(crop, 0.0, 1.0), albedo), axis=-1).astype(np.float16)
-    return terrain_rgba, biomes_rgba, float(d["valley_asl"]), float(h_agl.max())
+    z_ref_asl = float(d["z_ref_asl"]) if "z_ref_asl" in d else float(d["valley_asl"])
+    return terrain_rgba, biomes_rgba, z_ref_asl, float(h_agl.max())
 
 
 def load_live_atmos(valley_asl: float, path: str = LIVE_NPZ) -> AtmosDataset:
@@ -1383,9 +1402,9 @@ void main() {
     vec4 env0 = texelFetch(uEnvTex, ivec2(j, 0), 0);
     float tempK = clamp((env0.z + th.x) * env0.y, 190.0, 330.0);
     float tc = tempK - 273.15;
-    float rh = clamp(th.y / max(qsatW(tempK, env0.x), 1e-6), 0.02, 1.0);
-    float gam = log(rh) + (17.27 * tc) / max(237.3 + tc, 15.0);
-    float td = (237.3 * gam) / max(17.27 - gam, 0.5);
+    float rh = clamp(th.y / max(qsatW(tempK, env0.x), 1e-6), 0.01, 1.0);
+    float gam = log(rh) + (17.625 * tc) / max(243.04 + tc, 15.0);
+    float td = (243.04 * gam) / max(17.625 - gam, 0.5);
     imageStore(uProbeOut, ivec2(j, 0), vec4(tc, td, wS / 9.0, th.z * 1000.0));
     imageStore(uProbeOut, ivec2(j, 1), vec4(th.w * 1000.0, (qrS / 9.0) * 1000.0, rh * 100.0, env0.x));
 }
@@ -2014,7 +2033,7 @@ void main() {
 
 
 # =============================================================================
-# 6. ESTACIÓN OBSERVACIONAL (CIELÓMETRO LIDAR + RADIOSONDEO REAL VS GPU)
+# 6. PANEL DIAGNÓSTICO (CIELÓMETRO SINTÉTICO + PERFIL NWP OPEN-METEO VS GPU)
 # =============================================================================
 
 class ObservatoryHUD:

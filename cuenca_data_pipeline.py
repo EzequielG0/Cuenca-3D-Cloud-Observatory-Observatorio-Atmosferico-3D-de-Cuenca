@@ -8,7 +8,8 @@ Genera dos artefactos en proyección UTM 17S (EPSG:32717, 40 km × 40 km, 512×5
   1. cuenca_static_gis.npz  : Copernicus DEM GLO-30 (30 m) + fracciones exactas desde
                               ESA WorldCover 2021 nativo (10 m -> bloques 8×8) +
                               parámetros superficiales físicos (albedo, z0, calor sensible).
-  2. cuenca_live_atmos.npz  : Sondeo vertical Open-Meteo (10 m .. 200 hPa) + NetCDF4 reales
+  2. cuenca_live_atmos.npz  : Perfil vertical de modelo numérico Open-Meteo NWP
+                              (10 m, 80 m .. 200 hPa; no es un radiosondeo) + NetCDF4 reales
                               de GOES-19 (CMIPF C13, ACHAF, ACMF, CODF diurno) proyectados
                               en malla local (40 km) y contexto regional (240 km).
 
@@ -217,10 +218,13 @@ def build_or_load_static_gis(grid: dict, rebuild: bool = False) -> dict:
         dtype=np.uint8, nodata=0, resampling=Resampling.nearest,
     )
 
-    # Cota base del valle (percentil 5 en radio de 4 km alrededor del centro de Cuenca)
+    # Cota del valle central de Cuenca (percentil 5 en radio 4 km, para referencia urbana/Open-Meteo)
     r_center = np.hypot(grid["x_rel_m"], grid["z_rel_m"])
     valley_asl = float(np.percentile(dem_asl[r_center < 4000.0], 5.0))
-    dem_agl = np.maximum(dem_asl - valley_asl, 0.0).astype(np.float32)
+    # Fase 6.1: referencia vertical en el punto más bajo del dominio para no aplanar valles bajos
+    # (ej. cañón del río Paute al NE). Toda la topografía queda >= 0 sin recorte artificial.
+    domain_min_asl = float(np.nanmin(dem_asl))
+    dem_agl = (dem_asl - domain_min_asl).astype(np.float32)
 
     # Fracciones continuas exactas desde 10 m (conserva ríos estrechos y bordes urbanos)
     forest_frac = _block_fraction(lc_hi, (10,))
@@ -262,6 +266,8 @@ def build_or_load_static_gis(grid: dict, rebuild: bool = False) -> dict:
         "elevation_asl": dem_asl,
         "elevation_agl": dem_agl,
         "valley_asl": np.float32(valley_asl),
+        "domain_min_asl": np.float32(domain_min_asl),
+        "z_ref_asl": np.float32(domain_min_asl),
         "landcover": lc_512,
         "urban_mask": urban_frac,
         "water_mask": water_frac,
@@ -292,13 +298,34 @@ def build_or_load_static_gis(grid: dict, rebuild: bool = False) -> dict:
 
 
 # =============================================================================
-# 3. SONDEO VERTICAL MULTINIVEL (OPEN-METEO) + CURVA DE PARCELA (CAPE/CIN)
+# 3. PERFIL VERTICAL DE MODELO NUMÉRICO (OPEN-METEO NWP) + CURVA DE PARCELA
 # =============================================================================
+# Constantes de presión de saturación sobre agua líquida: Alduchov & Eskridge (1996),
+# J. Appl. Meteor., 35, 601-609 (error relativo < 0.4% en [-40, 50] °C).
+# Unificadas entre pipeline, CPU (Sim_Nubes.py) y GPU (CS_COMMON / CS_COLUMN_PROBE).
+ES_A_HPA = 6.1094     # hPa, presión de saturación a 0 °C
+ES_B_WATER = 17.625   # adimensional
+ES_C_WATER = 243.04   # °C
+
+
+def es_water_hpa(temp_c: np.ndarray) -> np.ndarray:
+    """Presión de vapor de saturación sobre agua líquida [hPa] (Alduchov-Eskridge 1996)."""
+    tc = np.clip(np.asarray(temp_c, dtype=np.float64), -75.0, 55.0)
+    return ES_A_HPA * np.exp((ES_B_WATER * tc) / (tc + ES_C_WATER))
+
 
 def qsat_water(temp_k: np.ndarray, p_hpa: np.ndarray) -> np.ndarray:
-    tc = np.clip(temp_k - 273.15, -80.0, 55.0)
-    es = 6.1094 * np.exp((17.625 * tc) / (tc + 243.04))
-    return (EPS_GAS * es) / np.maximum(p_hpa - es, 1.5)
+    """Razón de mezcla de saturación sobre agua [kg/kg] usando Alduchov-Eskridge (1996)."""
+    es = es_water_hpa(np.asarray(temp_k, dtype=np.float64) - 273.15)
+    return (EPS_GAS * es) / np.maximum(np.asarray(p_hpa, dtype=np.float64) - es, 1.5)
+
+
+def dewpoint_c(temp_c: np.ndarray, rh_frac: np.ndarray) -> np.ndarray:
+    """Punto de rocío [°C] como inversa analítica exacta de es_water_hpa (Alduchov-Eskridge 1996)."""
+    tc = np.clip(np.asarray(temp_c, dtype=np.float64), -75.0, 55.0)
+    rh = np.clip(np.asarray(rh_frac, dtype=np.float64), 0.01, 1.0)
+    gam = np.log(rh) + (ES_B_WATER * tc) / (ES_C_WATER + tc)
+    return (ES_C_WATER * gam) / np.maximum(ES_B_WATER - gam, 0.5)
 
 
 def solar_elevation_deg(when_utc: datetime) -> float:
@@ -315,8 +342,24 @@ def solar_elevation_deg(when_utc: datetime) -> float:
     return math.degrees(math.asin(max(-1.0, min(1.0, sin_el))))
 
 
-def fetch_open_meteo_sounding(valley_asl: float) -> dict:
-    now_ec = datetime.now(TZ_EC)
+def fetch_open_meteo_profile(
+    valley_asl: float,
+    z_ref_asl: float | None = None,
+    payload: dict | None = None,
+    now_ec: datetime | None = None,
+) -> dict:
+    """Obtiene y procesa el perfil vertical del modelo numérico Open-Meteo (no radiosondeo).
+
+    Parámetros:
+        valley_asl: cota de superficie [m ASL] para solicitar a Open-Meteo.
+        z_ref_asl: cota base [m ASL] del dominio 3D (por defecto domain_min_asl o valley_asl).
+        payload: dict JSON pre-cargado opcional para pruebas offline reproducibles.
+        now_ec: datetime local opcional para seleccionar el índice horario.
+    """
+    if z_ref_asl is None:
+        z_ref_asl = valley_asl
+    if now_ec is None:
+        now_ec = datetime.now(TZ_EC)
     h_idx = min(max(now_ec.hour, 0), 23)
     levels = (700, 600, 500, 400, 300, 250, 200)
 
@@ -337,9 +380,12 @@ def fetch_open_meteo_sounding(valley_asl: float) -> dict:
         ),
         "hourly": ",".join(hr_vars),
     }
-    resp = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=10.0)
-    resp.raise_for_status()
-    data = resp.json()
+    if payload is not None:
+        data = payload
+    else:
+        resp = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=10.0)
+        resp.raise_for_status()
+        data = resp.json()
     cur, hr = data["current"], data["hourly"]
 
     def p_hr(k: str) -> float | None:
@@ -355,6 +401,8 @@ def fetch_open_meteo_sounding(valley_asl: float) -> dict:
     u_list = [-w10s * math.sin(math.radians(w10d))]
     v_list = [-w10s * math.cos(math.radians(w10d))]
 
+    # Niveles isobáricos por encima de la superficie + 80 m
+    iso_levels = []
     for p_lvl in levels:
         gh = p_hr(f"geopotential_height_{p_lvl}hPa")
         tc = p_hr(f"temperature_{p_lvl}hPa")
@@ -363,21 +411,47 @@ def fetch_open_meteo_sounding(valley_asl: float) -> dict:
         wd = p_hr(f"wind_direction_{p_lvl}hPa")
         if None in (gh, tc, rh, ws, wd) or gh <= valley_asl + 80.0:
             continue
-        z_asl_list.append(gh); p_list.append(float(p_lvl)); t_list.append(tc); rh_list.append(rh)
+        iso_levels.append((gh, float(p_lvl), tc, rh, ws, wd))
+
+    # Fase 6.2: integrar viento a 80 m AGL solicitado a Open-Meteo (interpolando p log-lineal, T y HR lineal)
+    w80s = p_hr("wind_speed_80m")
+    w80d = p_hr("wind_direction_80m")
+    wind_80m_integrated = False
+    if w80s is not None and w80d is not None and math.isfinite(w80s) and math.isfinite(w80d):
+        z80 = valley_asl + 80.0
+        if iso_levels and iso_levels[0][0] > z80 + 10.0:
+            gh1, p1, t1, rh1, _, _ = iso_levels[0]
+            frac = 80.0 / max(gh1 - valley_asl, 80.0)
+            p80 = math.exp(math.log(max(p0, 50.0)) + frac * (math.log(max(p1, 50.0)) - math.log(max(p0, 50.0))))
+            t80 = t0 + frac * (t1 - t0)
+            rh80 = rh0 + frac * (rh1 - rh0)
+        else:
+            p80 = p0 * math.exp(-G_ACCEL * 80.0 / (RD * (t0 + 273.15)))
+            t80 = t0 - 0.0065 * 80.0
+            rh80 = rh0
+        z_asl_list.append(z80)
+        p_list.append(p80)
+        t_list.append(t80)
+        rh_list.append(rh80)
+        u_list.append(-w80s * math.sin(math.radians(w80d)))
+        v_list.append(-w80s * math.cos(math.radians(w80d)))
+        wind_80m_integrated = True
+
+    for gh, p_lvl_f, tc, rh, ws, wd in iso_levels:
+        z_asl_list.append(gh); p_list.append(p_lvl_f); t_list.append(tc); rh_list.append(rh)
         u_list.append(-ws * math.sin(math.radians(wd)))
         v_list.append(-ws * math.cos(math.radians(wd)))
 
     z_asl = np.array(z_asl_list, dtype=np.float32)
-    z_agl = (z_asl - valley_asl).astype(np.float32)
+    z_agl = (z_asl - float(z_ref_asl)).astype(np.float32)
     p_hpa = np.array(p_list, dtype=np.float32)
     t_c = np.array(t_list, dtype=np.float32)
     rh_pct = np.array(rh_list, dtype=np.float32)
     u_ms = np.array(u_list, dtype=np.float32)
     v_ms = np.array(v_list, dtype=np.float32)
 
-    rh_frac = np.clip(rh_pct / 100.0, 0.02, 1.0)
-    gam = np.log(rh_frac) + (17.27 * t_c) / (237.3 + t_c)
-    td_c = (237.3 * gam / (17.27 - gam)).astype(np.float32)
+    rh_frac = np.clip(rh_pct / 100.0, 0.01, 1.0)
+    td_c = dewpoint_c(t_c, rh_frac).astype(np.float32)
     t_k = t_c + 273.15
     qv = (qsat_water(t_k, p_hpa) * rh_frac).astype(np.float32)
     theta = (t_k * np.power(1000.0 / p_hpa, RD / CP)).astype(np.float32)
@@ -452,7 +526,14 @@ def fetch_open_meteo_sounding(valley_asl: float) -> dict:
         "freeze_agl_m": np.float32(freeze_agl),
         "cape_jkg": np.float32(cape),
         "cin_jkg": np.float32(cin),
+        "profile_source": "Open-Meteo NWP (modelo numérico, no radiosondeo)",
+        "wind_80m_integrated": np.bool_(wind_80m_integrated),
+        "z_ref_asl": np.float32(z_ref_asl),
     }
+
+
+# Alias de compatibilidad retroactiva
+fetch_open_meteo_sounding = fetch_open_meteo_profile
 
 
 # =============================================================================
@@ -593,6 +674,7 @@ def retrieve_cuenca_clouds_from_goes(static: dict, sounding: dict, local_grid: d
         raise RuntimeError("No se pudo recuperar GOES-19 Banda 13 (CMIPF C13).")
 
     dem_agl = static["elevation_agl"]
+    z_ref_asl = float(static.get("z_ref_asl", static["valley_asl"]))
     valley_asl = float(static["valley_asl"])
     t_surf_clear_k = (float(sounding["t_c"][0]) + 273.15) - 0.0064 * dem_agl
     delta_t_k = (t_surf_clear_k - tb_loc).astype(np.float32)
@@ -613,7 +695,7 @@ def retrieve_cuenca_clouds_from_goes(static: dict, sounding: dict, local_grid: d
     else:
         cth_asl = z_top_tb
     cth_asl = np.where(cloud_mask > 0.5, np.maximum(cth_asl, static["elevation_asl"] + 200.0), np.nan).astype(np.float32)
-    cth_agl = (cth_asl - valley_asl).astype(np.float32)
+    cth_agl = (cth_asl - z_ref_asl).astype(np.float32)
 
     # Separación física de capas para la simulación 3D (caja fluida <= 6.2 km vs cirros altos > 6.2 km)
     low_mid_mask = ((cloud_mask > 0.5) & (cth_agl <= 6200.0)).astype(np.float32)
@@ -661,7 +743,7 @@ def save_diagnostic_figure(static: dict, sounding: dict, goes: dict, local_grid:
     fig, axs = plt.subplots(2, 2, figsize=(13.6, 10.6), dpi=150)
     fig.patch.set_facecolor("#f8f9fb")
     fig.suptitle(
-        f"Cuenca, Ecuador — Validación Observacional ({sounding['stamp']} local | UTM 17S)\n"
+        f"Cuenca, Ecuador — Ingesta NWP Open-Meteo + GOES-19 ({sounding['stamp']} local | UTM 17S)\n"
         f"GOES-19 C13: {goes['goes_c13_file']}",
         fontsize=11.5, fontweight="bold", y=0.985,
     )
@@ -786,7 +868,7 @@ def save_diagnostic_figure(static: dict, sounding: dict, goes: dict, local_grid:
     ax3.set_xlim(-52.0, 29.0)
     ax3.grid(True, alpha=0.30)
     ax3.set_title(
-        f"Sondeo Open-Meteo | CAPE {sounding['cape_jkg']:.0f} / CIN {sounding['cin_jkg']:.0f} J/kg",
+        f"Perfil NWP Open-Meteo (no radiosondeo) | CAPE {sounding['cape_jkg']:.0f} / CIN {sounding['cin_jkg']:.0f} J/kg",
         fontsize=9.6, pad=6,
     )
     ax3.set_xlabel("Temperatura (°C)", fontsize=9)
@@ -817,8 +899,9 @@ def main() -> None:
 
     static = build_or_load_static_gis(local_grid, rebuild=args.rebuild)
     valley_asl = float(static["valley_asl"])
+    z_ref_asl = float(static.get("z_ref_asl", valley_asl))
 
-    sounding = fetch_open_meteo_sounding(valley_asl)
+    sounding = fetch_open_meteo_profile(valley_asl, z_ref_asl=z_ref_asl)
     goes = retrieve_cuenca_clouds_from_goes(static, sounding, local_grid, reg_grid)
 
     np.savez_compressed(LIVE_NPZ, **{**sounding, **goes})

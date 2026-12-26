@@ -105,6 +105,8 @@ def generate_synthetic_static_gis(
         "elevation_asl": elevation_asl,
         "elevation_agl": elevation_agl,
         "valley_asl": np.float32(valley_asl),
+        "domain_min_asl": np.float32(float(elevation_asl.min())),
+        "z_ref_asl": np.float32(float(valley_asl)),
         "urban_mask": urban_mask,
         "water_mask": water_mask,
         "forest_mask": forest_mask,
