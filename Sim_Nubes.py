@@ -69,6 +69,13 @@ PHYS_HZ = 14.0
 DT_SIM = 6.5
 WARMUP_STEPS = 22
 MG_PRE_SMOOTH, MG_COARSE_SMOOTH, MG_POST_SMOOTH = 4, 12, 4
+# Fase 4.3: parada adaptativa del solver multigrid de Poisson por tolerancia de residuo
+# MG_MAX_CYCLES: tope de ciclos V por paso (rango [1, 8]; 2-3 ciclos mantienen presupuesto <1.5 ms en GTX 1050 Ti)
+# MG_TOL_REL: tolerancia relativa ||r||_2 / ||b||_2 (adimensional; rango [1e-4, 0.2])
+# MG_TOL_ABS: tolerancia absoluta ||r||_2 [kg/(m^3*s)] para estados casi en reposo
+MG_MAX_CYCLES = 3
+MG_TOL_REL = 0.05
+MG_TOL_ABS = 1e-6
 
 G_ACCEL, CP, RD, RV = 9.80665, 1004.0, 287.05, 461.50
 LV, LF = 2.501e6, 3.337e5
@@ -1158,6 +1165,61 @@ void main() {
 }
 """
 
+CS_MG_RESIDUAL = """
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+const ivec3 GRID = ivec3(NX, NY, NZ);
+const vec3 DOMAIN = vec3(LX, LY, LZ);
+const vec3 CELL = vec3(DX, DY, DZ);
+uniform sampler3D uPresFine, uRhsFine;
+uniform sampler2D uTerrainTex;
+layout(rgba32f, binding = 0) writeonly uniform image2D uResOut;
+
+vec2 cellToGISUV(ivec2 xz, ivec2 gridXZ) {
+    vec2 wXZ = ((vec2(xz) + 0.5) / vec2(gridXZ) - 0.5) * DOMAIN.xz;
+    return clamp(wXZ / TERRAIN_SPAN + 0.5, vec2(0.001), vec2(0.999));
+}
+bool isFluidCell(ivec3 c, ivec3 gDim, vec3 cDim, sampler2D terrainTex) {
+    if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, gDim))) return false;
+    return ((float(c.y) + 0.5) * cDim.y) >= textureLod(terrainTex, cellToGISUV(c.xz, gDim.xz), 0.0).r;
+}
+void main() {
+    ivec2 tid = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(tid, ivec2(16)))) return;
+    float wx = 1.0 / (CELL.x * CELL.x);
+    float wy = 1.0 / (CELL.y * CELL.y);
+    float wz = 1.0 / (CELL.z * CELL.z);
+    ivec3 offs[6] = ivec3[6](ivec3(1,0,0), ivec3(-1,0,0), ivec3(0,1,0), ivec3(0,-1,0), ivec3(0,0,1), ivec3(0,0,-1));
+    float ws[6] = float[6](wx, wx, wy, wy, wz, wz);
+
+    float sumR2 = 0.0, sumB2 = 0.0, maxR = 0.0;
+    int cnt = 0;
+    for (int z = tid.y; z < GRID.z; z += 16) {
+        for (int x = tid.x; x < GRID.x; x += 16) {
+            for (int y = 0; y < GRID.y; ++y) {
+                ivec3 c = ivec3(x, y, z);
+                if (!isFluidCell(c, GRID, CELL, uTerrainTex)) continue;
+                float diag = 0.0, sumN = 0.0;
+                for (int i = 0; i < 6; ++i) {
+                    ivec3 nb = c + offs[i];
+                    if (nb.y < 0 || nb.y >= GRID.y) continue;
+                    if (nb.x < 0 || nb.x >= GRID.x || nb.z < 0 || nb.z >= GRID.z) { diag += ws[i]; continue; }
+                    if (!isFluidCell(nb, GRID, CELL, uTerrainTex)) continue;
+                    diag += ws[i];
+                    sumN += ws[i] * texelFetch(uPresFine, nb, 0).r;
+                }
+                float b = texelFetch(uRhsFine, c, 0).r;
+                float r = b - (diag * texelFetch(uPresFine, c, 0).r - sumN);
+                sumR2 += r * r;
+                sumB2 += b * b;
+                maxR = max(maxR, abs(r));
+                cnt++;
+            }
+        }
+    }
+    imageStore(uResOut, tid, vec4(sumR2, sumB2, maxR, float(cnt)));
+}
+"""
+
 CS_PROJECT_PACK = CS_COMMON + """
 uniform sampler3D uVelIn, uPresIn, uThermoIn, uPrecipIn;
 uniform sampler2D uTerrainTex, uEnvTex;
@@ -1947,7 +2009,7 @@ class ObservatoryHUD:
             pygame.draw.lines(s, (120, 55, 55), False, [(tx_fn(float(t)), ty_z(float(z))) for z, t in zip(atmos.z_agl[obs_m], atmos.t_c[obs_m])], 1)
             pygame.draw.lines(s, (45, 110, 70), False, [(tx_fn(float(t)), ty_z(float(z))) for z, t in zip(atmos.z_agl[obs_m], atmos.td_c[obs_m])], 1)
 
-        for j in range(NY):
+        for j in range(self.ny):
             yy = ty_j(j)
             ql_px = int(min(qc[j] * 48.0, 48.0))
             qi_px = int(min(qi[j] * 48.0, 48.0))
@@ -2040,10 +2102,11 @@ class GPUCloudObservatory:
         self.t_env = ctx.texture((self.ny, 3), 4, dtype="f4")
         self.t_probe = ctx.texture((self.ny, 2), 4, dtype="f4")
         self.t_cover = ctx.texture((16, 16), 4, dtype="f4")
+        self.t_mg_res = ctx.texture((16, 16), 4, dtype="f4")
         self.t_surf_precip = ctx.texture((self.nx, self.nz), 1, dtype="f4")
         self.t_surf_precip.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self.t_dummy_hud = ctx.texture((1, 1), 4, bytes(4))
-        for t in (self.t_env, self.t_probe, self.t_cover):
+        for t in (self.t_env, self.t_probe, self.t_cover, self.t_mg_res):
             t.filter = (moderngl.NEAREST, moderngl.NEAREST)
 
         def vol3d(dim, comp: int, dtype: str = "f4"):
@@ -2075,6 +2138,7 @@ class GPUCloudObservatory:
         self.cs_rbgs = ctx.compute_shader(prep_glsl(CS_RBGS, self.glsl_overrides))
         self.cs_mg_res = ctx.compute_shader(prep_glsl(CS_MG_RESTRICT, self.glsl_overrides))
         self.cs_mg_pro = ctx.compute_shader(prep_glsl(CS_MG_PROLONG, self.glsl_overrides))
+        self.cs_mg_resid = ctx.compute_shader(prep_glsl(CS_MG_RESIDUAL, self.glsl_overrides))
         self.cs_proj = ctx.compute_shader(prep_glsl(CS_PROJECT_PACK, self.glsl_overrides))
         self.cs_probe = ctx.compute_shader(prep_glsl(CS_COLUMN_PROBE, self.glsl_overrides))
         self.cs_cover = ctx.compute_shader(prep_glsl(CS_COVER, self.glsl_overrides))
@@ -2124,6 +2188,11 @@ class GPUCloudObservatory:
         self.orographic_blend_enabled = False
         self.vort_eps = VORT_EPS
         self.dt_sim = DT_SIM
+        self.mg_max_cycles = MG_MAX_CYCLES
+        self.mg_tol_rel = MG_TOL_REL
+        self.mg_tol_abs = MG_TOL_ABS
+        self.mg_adaptive = True
+        self.last_mg_residuals: list[dict[str, float]] = []
         self.atmos = atmos
         self.set_atmos(atmos, reinit=True)
 
@@ -2235,6 +2304,38 @@ class GPUCloudObservatory:
             set_uniforms(self.cs_rbgs, {"uParity": 0}); runner(self.cs_rbgs)
             set_uniforms(self.cs_rbgs, {"uParity": 1}); runner(self.cs_rbgs)
 
+    def measure_mg_residual(self) -> dict[str, float]:
+        """Mide el residuo fino de Poisson r = b - A*p en GPU mediante reducción 16x16."""
+        self.pres.use(0); self.rhs.use(1); self.t_terrain.use(2)
+        set_uniforms(self.cs_mg_resid, {"uPresFine": 0, "uRhsFine": 1, "uTerrainTex": 2})
+        self.t_mg_res.bind_to_image(0, read=False, write=True)
+        self.cs_mg_resid.run(1, 1, 1)
+        self.ctx.memory_barrier()
+        arr = np.frombuffer(self.t_mg_res.read(), dtype=np.float32).reshape(16, 16, 4).astype(np.float64)
+        l2_res = float(math.sqrt(max(float(arr[..., 0].sum()), 0.0)))
+        l2_rhs = float(math.sqrt(max(float(arr[..., 1].sum()), 0.0)))
+        max_abs = float(arr[..., 2].max())
+        rel_res = l2_res / l2_rhs if l2_rhs > 1e-12 else 0.0
+        return {"l2": l2_res, "rhs_l2": l2_rhs, "rel": rel_res, "max_abs": max_abs}
+
+    def _run_mg_vcycle(self, fine_d, fine_c, coarse_d, coarse_c) -> None:
+        self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_PRE_SMOOTH, coarse=False)
+
+        self.pres.use(0); self.rhs.use(1); self.t_terrain.use(2)
+        set_uniforms(self.cs_mg_res, {"uPresFine": 0, "uRhsFine": 1, "uTerrainTex": 2})
+        self.c_rhs.bind_to_image(0, read=False, write=True)
+        self.c_err.bind_to_image(1, read=False, write=True)
+        self._run_coarse(self.cs_mg_res)
+
+        self._rbgs_pass(self.c_err, self.c_rhs, coarse_d, coarse_c, MG_COARSE_SMOOTH, coarse=True)
+
+        self.c_err.use(0); self.t_terrain.use(1)
+        set_uniforms(self.cs_mg_pro, {"uCoarseErr": 0, "uTerrainTex": 1})
+        self.pres.bind_to_image(0, read=True, write=True)
+        self._run_fine(self.cs_mg_pro)
+
+        self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_POST_SMOOTH, coarse=False)
+
     def _project_and_pack(self) -> None:
         vn, cn = 1 - self.vi, 1 - self.ci
         self.vel[self.vi].use(0); self.pres.use(1); self.thermo[self.ti].use(2)
@@ -2334,22 +2435,24 @@ class GPUCloudObservatory:
 
         fine_d, fine_c = (self.nx, self.ny, self.nz), (self.dx, self.dy, self.dz)
         coarse_d, coarse_c = (self.cnx, self.cny, self.cnz), (self.dx * 2.0, self.dy * 2.0, self.dz * 2.0)
-        self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_PRE_SMOOTH, coarse=False)
-
-        self.pres.use(0); self.rhs.use(1); self.t_terrain.use(2)
-        set_uniforms(self.cs_mg_res, {"uPresFine": 0, "uRhsFine": 1, "uTerrainTex": 2})
-        self.c_rhs.bind_to_image(0, read=False, write=True)
-        self.c_err.bind_to_image(1, read=False, write=True)
-        self._run_coarse(self.cs_mg_res)
-
-        self._rbgs_pass(self.c_err, self.c_rhs, coarse_d, coarse_c, MG_COARSE_SMOOTH, coarse=True)
-
-        self.c_err.use(0); self.t_terrain.use(1)
-        set_uniforms(self.cs_mg_pro, {"uCoarseErr": 0, "uTerrainTex": 1})
-        self.pres.bind_to_image(0, read=True, write=True)
-        self._run_fine(self.cs_mg_pro)
-
-        self._rbgs_pass(self.pres, self.rhs, fine_d, fine_c, MG_POST_SMOOTH, coarse=False)
+        max_cycles = max(int(self.mg_max_cycles), 1)
+        mg_hist: list[dict[str, float]] = []
+        if self.mg_adaptive:
+            r0 = self.measure_mg_residual()
+            r0["cycle"] = 0
+            mg_hist.append(r0)
+            if r0["l2"] > self.mg_tol_abs and r0["rel"] > self.mg_tol_rel:
+                for cyc in range(1, max_cycles + 1):
+                    self._run_mg_vcycle(fine_d, fine_c, coarse_d, coarse_c)
+                    rc = self.measure_mg_residual()
+                    rc["cycle"] = cyc
+                    mg_hist.append(rc)
+                    if rc["l2"] <= self.mg_tol_abs or rc["rel"] <= self.mg_tol_rel:
+                        break
+        else:
+            for _ in range(max_cycles):
+                self._run_mg_vcycle(fine_d, fine_c, coarse_d, coarse_c)
+        self.last_mg_residuals = mg_hist
         self._project_and_pack()
 
         jl = min(int((self.low_layer[0] + 0.5 * self.low_layer[1]) / self.dy), self.ny - 1)
@@ -2364,10 +2467,10 @@ class GPUCloudObservatory:
 
     def read_column_probe(self, world_xz: tuple[float, float] | None = None) -> np.ndarray:
         if world_xz is None:
-            cx, cz = NX // 2, NZ // 2
+            cx, cz = self.nx // 2, self.nz // 2
         else:
-            cx = int(np.clip((world_xz[0] / LX + 0.5) * NX, 1, NX - 2))
-            cz = int(np.clip((world_xz[1] / LZ + 0.5) * NZ, 1, NZ - 2))
+            cx = int(np.clip((world_xz[0] / LX + 0.5) * self.nx, 1, self.nx - 2))
+            cz = int(np.clip((world_xz[1] / LZ + 0.5) * self.nz, 1, self.nz - 2))
         self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2); self.t_env.use(3)
         set_uniforms(self.cs_probe, {
             "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uEnvTex": 3, "uProbeXZ": (cx, cz),
@@ -2375,7 +2478,7 @@ class GPUCloudObservatory:
         self.t_probe.bind_to_image(0, read=False, write=True)
         self.cs_probe.run(1, 1, 1)
         self.ctx.memory_barrier()
-        return np.frombuffer(self.t_probe.read(), dtype=np.float32).reshape(2, NY, 4)
+        return np.frombuffer(self.t_probe.read(), dtype=np.float32).reshape(2, self.ny, 4)
 
     def _terrain_at_grid_xz(self) -> np.ndarray:
         """Muestrea self.terrain_h en los centros (z, x) de la malla 3D igual que GLSL terrainAtCell."""
@@ -2562,8 +2665,39 @@ class GPUCloudObservatory:
             np.isnan(vel).any() or np.isnan(thermo).any() or np.isnan(qr).any()
         )
 
+        mg_hist = self.last_mg_residuals
+        if mg_hist:
+            mg_info = {
+                "cycles_run": int(mg_hist[-1]["cycle"]),
+                "max_cycles": int(self.mg_max_cycles),
+                "tol_rel": float(self.mg_tol_rel),
+                "tol_abs": float(self.mg_tol_abs),
+                "rhs_l2": float(mg_hist[0]["rhs_l2"]),
+                "initial_l2": float(mg_hist[0]["l2"]),
+                "initial_rel": float(mg_hist[0]["rel"]),
+                "final_l2": float(mg_hist[-1]["l2"]),
+                "final_rel": float(mg_hist[-1]["rel"]),
+                "final_max_abs": float(mg_hist[-1]["max_abs"]),
+                "history": mg_hist,
+            }
+        else:
+            mg_info = {
+                "cycles_run": int(self.mg_max_cycles) if not self.mg_adaptive else 0,
+                "max_cycles": int(self.mg_max_cycles),
+                "tol_rel": float(self.mg_tol_rel),
+                "tol_abs": float(self.mg_tol_abs),
+                "rhs_l2": 0.0,
+                "initial_l2": 0.0,
+                "initial_rel": 0.0,
+                "final_l2": 0.0,
+                "final_rel": 0.0,
+                "final_max_abs": 0.0,
+                "history": [],
+            }
+
         return {
             "clamps": clamps,
+            "multigrid": mg_info,
             "grid": {"nx": self.nx, "ny": self.ny, "nz": self.nz, "dx_m": self.dx, "dy_m": self.dy, "dz_m": self.dz, "n_fluid": n_fluid},
             "step_count": int(self.step_count),
             "has_nan": has_nan,
