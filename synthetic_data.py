@@ -240,6 +240,151 @@ def generate_synthetic_dataset(
     return static_path, live_path
 
 
+
+
+def generate_regime_dataset(
+    out_dir: str,
+    regime: str,
+    grid_n: int = 64,
+    reg_n: int = 32,
+    valley_asl: float = DEFAULT_VALLEY_ASL,
+):
+    """Fase 9.3: Genera un dataset sintético determinista y su observación independiente
+    (`EvaluationObs`) para 5 regímenes atmosféricos de Cuenca:
+    - clear_morning, clear_night, stratiform_morning, convective_afternoon, stratiform_night.
+    """
+    from cuenca_sim.validation import EvaluationObs
+
+    specs = {
+        "clear_morning": {
+            "local_iso": "2026-03-20T08:00:00-05:00",
+            "utc_iso": "2026-03-20T13:00:00+00:00",
+            "t_surf": 14.5, "lapse": 6.2e-3, "inv_k": 0.0,
+            "rh_base": 36.0, "rh_amp": 0.0, "rh_z0": 2000.0, "rh_w": 700.0,
+            "u0": -2.0, "v0": 0.8, "cape": 40.0, "cin": -60.0,
+            "obs_cov": 0.05, "obs_cbh": None, "obs_prec": 0.0,
+        },
+        "clear_night": {
+            "local_iso": "2026-03-20T22:30:00-05:00",
+            "utc_iso": "2026-03-21T03:30:00+00:00",
+            "t_surf": 10.5, "lapse": 6.0e-3, "inv_k": 1.8,
+            "rh_base": 42.0, "rh_amp": 0.0, "rh_z0": 2000.0, "rh_w": 700.0,
+            "u0": -1.5, "v0": 0.5, "cape": 10.0, "cin": -90.0,
+            "obs_cov": 0.0, "obs_cbh": None, "obs_prec": 0.0,
+        },
+        "stratiform_morning": {
+            "local_iso": "2026-03-21T07:30:00-05:00",
+            "utc_iso": "2026-03-21T12:30:00+00:00",
+            "t_surf": 13.0, "lapse": 5.6e-3, "inv_k": 0.0,
+            "rh_base": 72.0, "rh_amp": 30.0, "rh_z0": 2000.0, "rh_w": 850.0,
+            "u0": -3.2, "v0": 1.0, "cape": 180.0, "cin": -20.0,
+            "obs_cov": 0.85, "obs_cbh": 1200.0, "obs_prec": 0.2,
+        },
+        "convective_afternoon": {
+            "local_iso": "2026-03-21T15:00:00-05:00",
+            "utc_iso": "2026-03-21T20:00:00+00:00",
+            "t_surf": 22.0, "lapse": 7.6e-3, "inv_k": 0.0,
+            "rh_base": 78.0, "rh_amp": 26.0, "rh_z0": 2800.0, "rh_w": 1650.0,
+            "u0": -4.5, "v0": 1.8, "cape": 1250.0, "cin": -5.0,
+            "obs_cov": 0.85, "obs_cbh": 1000.0, "obs_prec": 2.5,
+        },
+        "stratiform_night": {
+            "local_iso": "2026-03-21T21:00:00-05:00",
+            "utc_iso": "2026-03-22T02:00:00+00:00",
+            "t_surf": 12.5, "lapse": 5.5e-3, "inv_k": 0.5,
+            "rh_base": 70.0, "rh_amp": 31.5, "rh_z0": 2200.0, "rh_w": 850.0,
+            "u0": -2.8, "v0": 0.9, "cape": 110.0, "cin": -35.0,
+            "obs_cov": 0.80, "obs_cbh": 1400.0, "obs_prec": 0.1,
+        },
+    }
+    if regime not in specs:
+        raise ValueError(f"Régimen desconocido '{regime}'. Válidos: {tuple(specs)}")
+
+    sp = specs[regime]
+    os.makedirs(out_dir, exist_ok=True)
+    static_path = os.path.join(out_dir, f"{regime}_static_gis.npz")
+    live_path = os.path.join(out_dir, f"{regime}_live_atmos.npz")
+    generate_synthetic_static_gis(static_path, grid_n=grid_n, valley_asl=valley_asl)
+
+    z_agl = np.linspace(0.0, 9500.0, 32, dtype=np.float64)
+    t_c = sp["t_surf"] - sp["lapse"] * z_agl
+    if sp["inv_k"] > 0.0:
+        t_c = t_c - sp["inv_k"] * np.exp(-z_agl / 250.0)
+    t_k = t_c + 273.15
+
+    p_hpa = np.empty_like(z_agl)
+    p_hpa[0] = 755.0
+    for i in range(1, len(z_agl)):
+        dz = z_agl[i] - z_agl[i - 1]
+        tm = 0.5 * (t_k[i] + t_k[i - 1])
+        p_hpa[i] = p_hpa[i - 1] * np.exp(-G_ACCEL * dz / (RD * tm))
+
+    rh_pct = np.clip(
+        sp["rh_base"]
+        + sp["rh_amp"] * np.exp(-0.5 * ((z_agl - sp["rh_z0"]) / sp["rh_w"]) ** 2)
+        - 18.0 * np.clip((z_agl - 6200.0) / 3000.0, 0.0, 1.0),
+        12.0,
+        104.0,
+    )
+    td_c = _dewpoint_from_t_rh(t_c, np.minimum(rh_pct, 100.0))
+    u_ms = sp["u0"] - 3.5 * np.tanh(z_agl / 4500.0)
+    v_ms = sp["v0"] * np.cos(z_agl / 3200.0)
+
+    lcl_agl_m = float(np.clip(125.0 * (t_c[0] - td_c[0]), 350.0, 3500.0))
+    idx_f = np.where(t_c <= 0.0)[0]
+    freeze_agl_m = float(z_agl[idx_f[0]]) if idx_f.size else 2500.0
+
+    # GOES-19 en cero/neutro para garantizar que en modo 'free' no hay dependencia alguna de GOES
+    zeros_loc = np.zeros((grid_n, grid_n), dtype=np.float32)
+    zeros_reg = np.zeros((reg_n, reg_n), dtype=np.float32)
+
+    live = {
+        "schema_ver": np.int32(3),
+        "stamp": np.array(sp["local_iso"][:16]),
+        "generated_utc": np.array(sp["utc_iso"]),
+        "goes_c13_file": np.array(f"SYNTHETIC_REGIME_{regime.upper()}.nc"),
+        "z_agl_m": z_agl.astype(np.float32),
+        "p_hpa": p_hpa.astype(np.float32),
+        "t_c": t_c.astype(np.float32),
+        "td_c": td_c.astype(np.float32),
+        "rh_pct": rh_pct.astype(np.float32),
+        "u_ms": u_ms.astype(np.float32),
+        "v_ms": v_ms.astype(np.float32),
+        "precip_mm": np.float32(sp["obs_prec"]),
+        "cloud_low": np.float32(sp["obs_cov"]),
+        "cloud_mid": np.float32(sp["obs_cov"] * 0.6),
+        "cloud_high": np.float32(0.15 if sp["obs_cov"] > 0.5 else 0.0),
+        "lcl_agl_m": np.float32(lcl_agl_m),
+        "freeze_agl_m": np.float32(freeze_agl_m),
+        "cape_jkg": np.float32(sp["cape"]),
+        "cin_jkg": np.float32(sp["cin"]),
+        "goes_cloud_mask": zeros_loc,
+        "goes_low_mid_mask": zeros_loc,
+        "goes_cth_agl_m": zeros_loc,
+        "goes_tau_opt": zeros_loc,
+        "goes_high_mask": zeros_loc,
+        "goes_tb_reg_k": np.full((reg_n, reg_n), 285.0, dtype=np.float32),
+        "goes_ht_reg_asl_m": np.full((reg_n, reg_n), valley_asl, dtype=np.float32),
+        "goes_bcm_reg": zeros_reg,
+    }
+    np.savez_compressed(live_path, **live)
+
+    obs = EvaluationObs(
+        source_id=f"synthetic_independent_eval_{regime}",
+        timestamp_utc=sp["utc_iso"],
+        regime=regime,
+        t_2m_c=float(t_c[0]),
+        td_2m_c=float(td_c[0]),
+        rh_2m_pct=float(rh_pct[0]),
+        wind_speed_ms=float(np.hypot(u_ms[0], v_ms[0])),
+        cloud_cover_frac=float(sp["obs_cov"]),
+        cbh_agl_m=sp["obs_cbh"],
+        precip_mm_hr=float(sp["obs_prec"]),
+        metadata={"local_datetime_iso": sp["local_iso"]},
+    )
+    return static_path, live_path, obs
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Genera datos sintéticos .npz deterministas para Sim_Nubes.py")
     ap.add_argument("--out-dir", default="synthetic_data", help="Directorio de salida para los .npz")

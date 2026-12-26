@@ -390,7 +390,7 @@ def run_multi_regime_validation(
             ) as engine:
                 engine.set_mode("free", reinit=True)
                 for _ in range(steps):
-                    engine.step(sun_y=sun_y)
+                    engine.step_physics(sun_y)
                 ctx.finish()
                 diag = engine.compute_diagnostics()
 

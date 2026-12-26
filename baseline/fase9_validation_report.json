@@ -1,0 +1,222 @@
+{
+  "meta": {
+    "grid_dim": [
+      48,
+      24,
+      48
+    ],
+    "steps": 16,
+    "forcing_mode": "free",
+    "evaluation_type": "offline_synthetic_independent_regimes",
+    "note": "Evaluación ejecutada offline sin red usando perfiles de forzado separados de las observaciones objetivo; para validación con datos reales de Cuenca usar el catálogo INDEPENDENT_SOURCES_CATALOG (SECU METAR / IEM / GPM IMERG)."
+  },
+  "independent_sources_catalog": [
+    {
+      "id": "metar_secu_aviationweather",
+      "name": "METAR Aeropuerto Mariscal La Mar (SECU / CUE) — AviationWeather.gov API",
+      "url": "https://aviationweather.gov/data/api/",
+      "variables": "T_2m, Td_2m, viento 10m, QNH, visibilidad, capas nubosas (FEW/SCT/BKN/OVC) y CBH [ft AGL], tiempo presente",
+      "cadence": "Horaria (SPECI cuando hay cambios bruscos)",
+      "license": "Dominio público / servicio público gratuito US NWS (límite 100 req/min, sin SLA comercial)",
+      "availability": "Online abierto sin clave API (requiere red; no accesible en VM offline)",
+      "independent_of_forcing": "Sí (independiente de Open-Meteo NWP y GOES-19 ABI)"
+    },
+    {
+      "id": "metar_secu_iem",
+      "name": "Archivo histórico METAR SECU (red EC__ASOS) — Iowa Environmental Mesonet (IEM)",
+      "url": "https://mesonet.agron.iastate.edu/request/download.phtml?network=EC__ASOS",
+      "variables": "Series históricas multi-anuales de METAR SECU (T, Td, HR, viento, presión, cobertura y base de nubes)",
+      "cadence": "Horaria (sincronizado cada 10 min desde ingesta tiempo real)",
+      "license": "Acceso abierto académico (as-is, se solicita citación a IEM)",
+      "availability": "Descarga CSV/HTTP abierta (requiere red)",
+      "independent_of_forcing": "Sí (permite validación multi-día histórica por regímenes)"
+    },
+    {
+      "id": "metar_secu_dgac",
+      "name": "IFIS METAR SECU — Dirección General de Aviación Civil del Ecuador (DGAC)",
+      "url": "https://www.ais.aviacioncivil.gob.ec/metar/SECU",
+      "variables": "METAR oficial SECU decodificado y crudo (T, Td, HR, QNH, nubes)",
+      "cadence": "Horaria",
+      "license": "Información pública aeronáutica DGAC Ecuador (uso informativo)",
+      "availability": "Portal web público (sin API JSON formal documentada)",
+      "independent_of_forcing": "Sí"
+    },
+    {
+      "id": "ierse_uda_cuenca",
+      "name": "Red de Monitoreo Meteorológico Continuo — IERSE (Universidad del Azuay)",
+      "url": "https://ierse.uazuay.edu.ec/proyectos/meteorologia-continua/",
+      "variables": "T, HR y presión barométrica en 9 estaciones urbanas de Cuenca (Calle Larga, Remigio Crespo, Parque Industrial, etc.)",
+      "cadence": "~5-10 min en tiempo casi real",
+      "license": "Licencia abierta no declarada explícitamente en portal (requiere atribución/permiso académico para redistribución)",
+      "availability": "Visualización web pública; sin endpoint API abierto documentado",
+      "independent_of_forcing": "Sí (observaciones in situ de superficie en la ciudad)"
+    },
+    {
+      "id": "ucuenca_etapa_hidromet",
+      "name": "Observatorio Ecohidrológico UCuenca (iDRHICA) + Red Hidrometeorológica ETAPA EP",
+      "url": "https://www.ucuenca.edu.ec/departamentos/recursos-hidricos-y-ciencias-ambientales/",
+      "variables": "Pluviómetros y estaciones meteorológicas en gradiente altitudinal 2600-4450 m s.n.m. (valle de Cuenca hasta Cajas)",
+      "cadence": "Sub-horaria / diaria según estación",
+      "license": "Institucional / académica (solicitud o convenio con UCuenca / ETAPA EP)",
+      "availability": "Acceso restringido a solicitud institucional (no descarga abierta directa)",
+      "independent_of_forcing": "Sí (pluviómetros de alta montaña críticos para validar precipitación orográfica)"
+    },
+    {
+      "id": "datosabiertos_inamhi_iige",
+      "name": "Estaciones Meteorológicas INAMHI e IIGE (incl. Baños Cuenca) — Datos Abiertos Ecuador",
+      "url": "https://www.datosabiertos.gob.ec/dataset/registro-de-las-estaciones-metereologicas",
+      "variables": "Temperatura, precipitación y metadatos geográficos (CSV/ODS históricos)",
+      "cadence": "Histórica (diaria/mensual según dataset)",
+      "license": "Creative Commons Attribution (CC-BY) en portal Datos Abiertos Ecuador",
+      "availability": "Descarga abierta CSV/ODS (requiere red; no tiempo real)",
+      "independent_of_forcing": "Sí (referencia climatológica y validación histórica)"
+    },
+    {
+      "id": "nasa_gpm_imerg",
+      "name": "NASA GPM IMERG v07 (3IMERGHH / 3IMERGDF) — Precipitación Satelital",
+      "url": "https://gpm.nasa.gov/data/imerg",
+      "variables": "Tasa de precipitación [mm/h] global a 0.1° x 0.1° (~11 km) cada 30 min",
+      "cadence": "30 min (Early Run ~4 h latencia; Final Run ~3.5 meses calibrado con pluviómetros)",
+      "license": "NASA Open Data / CC BY 1.0 (requiere registro gratuito Earthdata/PPS)",
+      "availability": "Abierta con cuenta NASA Earthdata (requiere red)",
+      "independent_of_forcing": "Sí (sensor microondas/IR independiente de GOES-19 ABI y Open-Meteo)"
+    },
+    {
+      "id": "goes19_holdout_future",
+      "name": "GOES-19 ABI L2 (BCM / ACHT / COD) en ventana temporal futura t0 + Δt (hold-out)",
+      "url": "https://registry.opendata.aws/noaa-goes/",
+      "variables": "Máscara nubosa (BCM), tope de nubes (ACHT) y espesor óptico (COD) a t0 + 10..60 min",
+      "cadence": "10 min Full Disk",
+      "license": "Dominio público NOAA / AWS Open Data",
+      "availability": "Abierta sin autenticación en S3 (requiere red)",
+      "independent_of_forcing": "Solo en modo 'free' o cuando el instante t0 + Δt no se usa en asimilación"
+    }
+  ],
+  "cases": [
+    {
+      "regime": "clear_morning",
+      "local_datetime_iso": "2026-03-20T08:00:00-05:00",
+      "sun_y": 0.40833335136319604,
+      "is_night": false,
+      "forcing_mode": "free",
+      "eval_source_id": "synthetic_independent_eval_clear_morning",
+      "has_nan": false,
+      "max_abs_w_ms": 1.6951192617416382,
+      "cfl_max": 0.09821654322743416,
+      "mass_div_l2_kg_m3_s": 0.016050161457104865,
+      "qc_mean_gkg": 0.0,
+      "qi_mean_gkg": 0.0,
+      "qr_mean_gkg": 0.0,
+      "surf_precip_mean_mm": 0.0,
+      "precip_rate_mm_hr": 0.0,
+      "domain_cover_total": 0.0,
+      "target_cloud_cover": 0.05,
+      "target_precip_mm_hr": 0.0
+    },
+    {
+      "regime": "clear_night",
+      "local_datetime_iso": "2026-03-20T22:30:00-05:00",
+      "sun_y": -0.8793345838991775,
+      "is_night": true,
+      "forcing_mode": "free",
+      "eval_source_id": "synthetic_independent_eval_clear_night",
+      "has_nan": false,
+      "max_abs_w_ms": 1.3140686750411987,
+      "cfl_max": 0.07818002641201019,
+      "mass_div_l2_kg_m3_s": 0.01357380904285204,
+      "qc_mean_gkg": 0.0,
+      "qi_mean_gkg": 0.0,
+      "qr_mean_gkg": 0.0,
+      "surf_precip_mean_mm": 0.0,
+      "precip_rate_mm_hr": 0.0,
+      "domain_cover_total": 0.0,
+      "target_cloud_cover": 0.0,
+      "target_precip_mm_hr": 0.0
+    },
+    {
+      "regime": "stratiform_morning",
+      "local_datetime_iso": "2026-03-21T07:30:00-05:00",
+      "sun_y": 0.2867378641181355,
+      "is_night": false,
+      "forcing_mode": "free",
+      "eval_source_id": "synthetic_independent_eval_stratiform_morning",
+      "has_nan": false,
+      "max_abs_w_ms": 2.321343183517456,
+      "cfl_max": 0.1350816579759121,
+      "mass_div_l2_kg_m3_s": 0.02364567155174796,
+      "qc_mean_gkg": 0.005810377048045067,
+      "qi_mean_gkg": 0.0,
+      "qr_mean_gkg": 0.0,
+      "surf_precip_mean_mm": 0.0,
+      "precip_rate_mm_hr": 0.0,
+      "domain_cover_total": 0.7673611111111112,
+      "target_cloud_cover": 0.85,
+      "target_precip_mm_hr": 0.2
+    },
+    {
+      "regime": "convective_afternoon",
+      "local_datetime_iso": "2026-03-21T15:00:00-05:00",
+      "sun_y": 0.773196029829481,
+      "is_night": false,
+      "forcing_mode": "free",
+      "eval_source_id": "synthetic_independent_eval_convective_afternoon",
+      "has_nan": false,
+      "max_abs_w_ms": 3.4237265586853027,
+      "cfl_max": 0.1917606155872345,
+      "mass_div_l2_kg_m3_s": 0.0321602647762506,
+      "qc_mean_gkg": 0.05719105761130761,
+      "qi_mean_gkg": 0.051342851855013714,
+      "qr_mean_gkg": 0.001790427705688595,
+      "surf_precip_mean_mm": 3.9519184724667866e-07,
+      "precip_rate_mm_hr": 1.3679717789308108e-05,
+      "domain_cover_total": 1.0,
+      "target_cloud_cover": 0.85,
+      "target_precip_mm_hr": 2.5
+    },
+    {
+      "regime": "stratiform_night",
+      "local_datetime_iso": "2026-03-21T21:00:00-05:00",
+      "sun_y": -0.6323223894143887,
+      "is_night": true,
+      "forcing_mode": "free",
+      "eval_source_id": "synthetic_independent_eval_stratiform_night",
+      "has_nan": false,
+      "max_abs_w_ms": 2.083096742630005,
+      "cfl_max": 0.12152909225225449,
+      "mass_div_l2_kg_m3_s": 0.021366424060070135,
+      "qc_mean_gkg": 0.0026814328409455646,
+      "qi_mean_gkg": 0.0,
+      "qr_mean_gkg": 0.0,
+      "surf_precip_mean_mm": 0.0,
+      "precip_rate_mm_hr": 0.0,
+      "domain_cover_total": 0.058159722222222224,
+      "target_cloud_cover": 0.8,
+      "target_precip_mm_hr": 0.1
+    }
+  ],
+  "summary_metrics": {
+    "cloud_cover_frac": {
+      "n": 5,
+      "bias": -0.1448958333333333,
+      "mae": 0.20489583333333333,
+      "rmse": 0.3412202173641534,
+      "corr": 0.7237672112991743
+    },
+    "precip_rate_mm_hr": {
+      "n": 5,
+      "bias": -0.5599972640564422,
+      "mae": 0.5599972640564422,
+      "rmse": 1.1224911226017058,
+      "corr": 0.9970900179040448
+    },
+    "cloud_detection_skill_thr_015": {
+      "hits": 2,
+      "misses": 1,
+      "false_alarms": 0,
+      "correct_negatives": 2,
+      "pod": 0.6666666666666666,
+      "far": 0.0,
+      "csi": 0.6666666666666666
+    }
+  }
+}
