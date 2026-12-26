@@ -77,6 +77,17 @@ EPS_GAS = RD / RV
 
 VORT_EPS = 0.008
 TAU_WIND, TAU_Q, TAU_THETA, TAU_W = 260.0, 300.0, 700.0, 160.0
+# Fase 2: relajación térmica interior separada de la esponja (s; >3x periodo BV típico ~550 s; rango [600, inf])
+TAU_THETA_RELAX = 1800.0
+# Amortiguamiento vertical y difusión explícita (desactivables en pruebas físicas)
+TAU_W_DAMP = 95.0
+DIFF_VEL, DIFF_TH = 0.08, 0.06
+# Límites de seguridad física (Fase 2.5):
+# - THETA_P_CLAMP [K]: excursión adiabática seca máxima en 6.4 km (~3.5 K/km * 6.4 km = 22.4 K -> 25 K)
+# - BUOY_CLAMP [m/s^2]: g * (15 K / 300 K) ~ 0.49 m/s^2 -> 0.50 m/s^2
+# - UV_CLAMP, W_CLAMP [m/s]: cotas de seguridad para viento horizontal y vertical
+THETA_P_CLAMP, BUOY_CLAMP = 25.0, 0.50
+UV_CLAMP, W_CLAMP = 40.0, 15.0
 NUDGE_AMP = 0.14
 Q_AUTO, K_AUTO = 0.48e-3, 1.3e-3
 RAIN_FALL_MS, ICE_FALL_MS = 5.0, 0.55
@@ -437,6 +448,8 @@ GLSL_DEFINES = {
     "G_ACCEL": f"{G_ACCEL:.5f}", "CP": f"{CP:.2f}", "RD": f"{RD:.3f}", "RV": f"{RV:.3f}",
     "LV": f"{LV:.1f}", "LF": f"{LF:.1f}", "LS": f"{LS:.1f}", "EPS_GAS": f"{EPS_GAS:.6f}",
     "VORT_EPS": f"{VORT_EPS:.5f}", "TAU_WIND": f"{TAU_WIND:.2f}", "TAU_Q": f"{TAU_Q:.2f}",
+    "THETA_P_CLAMP": f"{THETA_P_CLAMP:.2f}", "BUOY_CLAMP": f"{BUOY_CLAMP:.3f}",
+    "UV_CLAMP": f"{UV_CLAMP:.2f}", "W_CLAMP": f"{W_CLAMP:.2f}",
     "TAU_THETA": f"{TAU_THETA:.2f}", "TAU_W": f"{TAU_W:.2f}", "NUDGE_AMP": f"{NUDGE_AMP:.4f}",
     "Q_AUTO": f"{Q_AUTO:.7f}", "K_AUTO": f"{K_AUTO:.6f}",
     "RAIN_FALL": f"{RAIN_FALL_MS:.3f}", "ICE_FALL": f"{ICE_FALL_MS:.3f}", "SURF_HEAT": f"{SURF_HEAT:.6f}",
@@ -495,6 +508,7 @@ CS_INIT = CS_COMMON + """
 uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
 uniform vec4 uLowLayer, uMidLayer;
 uniform float uCapeNorm;
+uniform int uForcingEnable;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
@@ -505,9 +519,18 @@ void main() {
     if (any(greaterThanEqual(gid, GRID))) return;
     vec4 env0 = texelFetch(uEnvTex, ivec2(gid.y, 0), 0);
     vec4 env1 = texelFetch(uEnvTex, ivec2(gid.y, 1), 0);
+    vec4 env2 = texelFetch(uEnvTex, ivec2(gid.y, 2), 0);
     float exner = env0.y, th0 = env0.z, qvs0 = env0.w;
     float U = env1.x, W = env1.y, rh = env1.z;
+    float qv0_base = env2.y;
     bool fluid = isFluidCell(gid, GRID, CELL, uTerrainTex);
+    if (uForcingEnable == 0) {
+        imageStore(uVelOut, gid, fluid ? vec4(U, 0.0, W, 0.0) : vec4(0.0));
+        imageStore(uThermoOut, gid, vec4(0.0, qv0_base, 0.0, 0.0));
+        imageStore(uPrecipOut, gid, vec4(0.0));
+        imageStore(uPresOut, gid, vec4(0.0));
+        return;
+    }
     vec2 uv = (vec2(gid.xz) + 0.5) / vec2(GRID.xz);
     vec4 pat = textureLod(uPatternTex, uv, 0.0);
     vec4 goes = textureLod(uGoesTex, cellToGISUV(gid.xz, GRID.xz), 0.0);
@@ -646,7 +669,8 @@ uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
 uniform vec4 uLowLayer, uMidLayer;
 uniform vec2 uShiftLow, uShiftMid, uBias;
 uniform float uPhase, uSunUp, uPrecipBoost, uLift, uCapeNorm;
-uniform int uUseGoes;
+uniform float uThetaRelaxRate, uWDampRate, uDiffVel, uDiffTh;
+uniform int uUseGoes, uForcingEnable, uSpongeEnable, uMicroEnable;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
@@ -675,8 +699,10 @@ void main() {
     if (any(greaterThanEqual(gid, GRID))) return;
     vec4 env0 = texelFetch(uEnvTex, ivec2(gid.y, 0), 0);
     vec4 env1 = texelFetch(uEnvTex, ivec2(gid.y, 1), 0);
+    vec4 env2 = texelFetch(uEnvTex, ivec2(gid.y, 2), 0);
     float pHpa = env0.x, exner = env0.y, th0 = env0.z, qvs0 = env0.w;
     float U_tgt = env1.x, W_tgt = env1.y, rh_env = env1.z, windW = env1.w;
+    float dth0_dz = env2.x, qv0_base = env2.y;
 
     vec4 th = texelFetch(uThermoIn, gid, 0);
     vec3 vel = texelFetch(uVelIn, gid, 0).xyz;
@@ -688,12 +714,16 @@ void main() {
         return;
     }
 
-    vel += 0.08 * lapVel(gid, vel);
-    th  += 0.06 * lapTh(gid, th);
+    if (uDiffVel > 0.0) vel += uDiffVel * lapVel(gid, vel);
+    if (uDiffTh > 0.0)  th  += uDiffTh  * lapTh(gid, th);
 
     float th_p = th.x, qv = max(th.y, 0.0), qc = max(th.z, 0.0), qi = max(th.w, 0.0);
     float yc = (float(gid.y) + 0.5) * CELL.y;
 
+    // Fase 2.2: advección vertical de la estratificación base D(theta')/Dt = -w * d(theta0)/dz + ...
+    th_p -= vel.y * dth0_dz * DT_SIM;
+
+    if (uMicroEnable == 1) {
     float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
     float qsw = qsatWater(tempK, pHpa);
     float dqw = max((qv - qsw) / (1.0 + (LV * LV * qsw) / (CP * RV * tempK * tempK)), -qc);
@@ -731,84 +761,94 @@ void main() {
         float evap = min(qr, min((qsw - qv) * 0.45, 0.00058 * sqrt(qr) * (1.0 - qv / max(qsw, 1e-6)) * DT_SIM));
         qr -= evap; qv += evap; th_p -= (LV / (CP * exner)) * evap;
     }
+    } // end uMicroEnable
+
+    float edgeD = float(min(min(gid.x, GRID.x - 1 - gid.x), min(gid.z, GRID.z - 1 - gid.z)));
+    float latSp = (uSpongeEnable == 1) ? (1.0 - sstep(0.0, 4.5, edgeD)) : 0.0;
+    float topSp = (uSpongeEnable == 1) ? (0.24 * sstep(DOMAIN.y - 950.0, DOMAIN.y, yc)) : 0.0;
 
     bool nearG = !isFluidCell(gid - ivec3(0, 1, 0), GRID, CELL, uTerrainTex);
     vec2 uv = (vec2(gid.xz) + 0.5) / vec2(GRID.xz);
     vec2 gisUV = cellToGISUV(gid.xz, GRID.xz);
-    if (nearG) {
-        float heatW = textureLod(uTerrainTex, gisUV, 0.0).a;
-        float hp = 0.75 + 0.50 * clamp(textureLod(uPatternTex, uv * 2.0, 0.0).g, -1.0, 1.0);
-        float solarTerm = max(uSunUp, 0.0) * heatW - 0.03 * (1.0 - clamp(uSunUp * 4.0, 0.0, 1.0));
-        th_p += DT_SIM * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
-    }
 
-    float c = cos(uPhase), s = sin(uPhase), rh_tgt = rh_env;
-    vec4 goes = textureLod(uGoesTex, gisUV, 0.0);
-    if (uUseGoes == 1 && goes.r < 0.25) {
-        rh_tgt = min(rh_tgt, 0.78);
-    } else if (uUseGoes == 1 && goes.g > 0.35 && goes.b > 450.0) {
-        vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
-        float gPat = c * pL.x + s * pL.y;
-        float base = clamp(min(uLowLayer.x, goes.b - 550.0), 550.0, 2200.0);
-        float top = clamp(goes.b + 160.0 * gPat, base + 380.0, DOMAIN.y - 350.0);
-        float win = sstep(base - 180.0, base + 140.0, yc) * (1.0 - sstep(top - 160.0, top + 200.0, yc));
-        rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * (0.40 + 0.80 * goes.a + 0.35 * gPat) + uBias.x), win);
-    } else {
-        float satB = (uUseGoes == 1) ? (0.25 * goes.a) : 0.0;
-        if (uLowLayer.z > 0.02) {
+    if (uForcingEnable == 1) {
+        if (nearG) {
+            float heatW = textureLod(uTerrainTex, gisUV, 0.0).a;
+            float hp = 0.75 + 0.50 * clamp(textureLod(uPatternTex, uv * 2.0, 0.0).g, -1.0, 1.0);
+            float solarTerm = max(uSunUp, 0.0) * heatW - 0.03 * (1.0 - clamp(uSunUp * 4.0, 0.0, 1.0));
+            th_p += DT_SIM * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
+        }
+
+        float c = cos(uPhase), s = sin(uPhase), rh_tgt = rh_env;
+        vec4 goes = textureLod(uGoesTex, gisUV, 0.0);
+        if (uUseGoes == 1 && goes.r < 0.25) {
+            rh_tgt = min(rh_tgt, 0.78);
+        } else if (uUseGoes == 1 && goes.g > 0.35 && goes.b > 450.0) {
             vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
-            float exc = (c * pL.x + s * pL.y + satB) - uLowLayer.w;
-            float top = uLowLayer.x + uLowLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
-            float win = sstep(uLowLayer.x - 160.0, uLowLayer.x + 120.0, yc) * (1.0 - sstep(top - 140.0, top + 200.0, yc));
-            rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.x), win);
+            float gPat = c * pL.x + s * pL.y;
+            float base = clamp(min(uLowLayer.x, goes.b - 550.0), 550.0, 2200.0);
+            float top = clamp(goes.b + 160.0 * gPat, base + 380.0, DOMAIN.y - 350.0);
+            float win = sstep(base - 180.0, base + 140.0, yc) * (1.0 - sstep(top - 160.0, top + 200.0, yc));
+            rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * (0.40 + 0.80 * goes.a + 0.35 * gPat) + uBias.x), win);
+        } else {
+            float satB = (uUseGoes == 1) ? (0.25 * goes.a) : 0.0;
+            if (uLowLayer.z > 0.02) {
+                vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
+                float exc = (c * pL.x + s * pL.y + satB) - uLowLayer.w;
+                float top = uLowLayer.x + uLowLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
+                float win = sstep(uLowLayer.x - 160.0, uLowLayer.x + 120.0, yc) * (1.0 - sstep(top - 140.0, top + 200.0, yc));
+                rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.x), win);
+            }
+            if (uMidLayer.z > 0.02) {
+                vec2 pM = textureLod(uPatternTex, fract(uv - uShiftMid), 0.0).ba;
+                float exc = (c * pM.x + s * pM.y + satB) - uMidLayer.w;
+                float top = uMidLayer.x + uMidLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
+                float win = sstep(uMidLayer.x - 200.0, uMidLayer.x + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 220.0, yc));
+                rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + 0.85 * NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.y), win);
+            }
         }
-        if (uMidLayer.z > 0.02) {
-            vec2 pM = textureLod(uPatternTex, fract(uv - uShiftMid), 0.0).ba;
-            float exc = (c * pM.x + s * pM.y + satB) - uMidLayer.w;
-            float top = uMidLayer.x + uMidLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
-            float win = sstep(uMidLayer.x - 200.0, uMidLayer.x + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 220.0, yc));
-            rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + 0.85 * NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.y), win);
+
+        vec2 pSub = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
+        float baseJitter = clamp((c * pSub.x + s * pSub.y) * 0.75, -1.0, 1.0) * 130.0;
+        float subLo = max(uLowLayer.x - 260.0 + baseJitter, 420.0);
+        float subHi = max(uLowLayer.x - 40.0 + baseJitter, subLo + 220.0);
+        float subCloud = 1.0 - sstep(subLo, subHi, yc);
+        rh_tgt = mix(rh_tgt, min(rh_tgt, 0.82), subCloud);
+
+        float qswLoc = qsatWater(clamp((th0 + th_p) * exner, 190.0, 330.0), pHpa);
+        float qt_tgt = min(rh_tgt, 1.0) * qswLoc + max(rh_tgt - 1.0, 0.0) * qvs0;
+        float qRate = mix(DT_SIM / TAU_Q, 0.38, latSp);
+        float dQt = (qt_tgt - (qv + qc + qi)) * qRate;
+        if (dQt >= 0.0) {
+            qv += dQt;
+        } else {
+            float dry = -dQt;
+            float qCond = qc + qi;
+            if (rh_tgt < 0.93 && qCond > 1e-6) {
+                float cut = min(qCond, dry * 0.42);
+                float fC = qc / qCond;
+                qc -= cut * fC;
+                qi -= cut * (1.0 - fC);
+                dry -= cut;
+            }
+            qv = max(qv - dry, 0.0);
         }
+
+        float wRel = mix(windW * (DT_SIM / TAU_WIND), 0.45, latSp);
+        vel.x += (U_tgt - vel.x) * wRel;
+        vel.z += (W_tgt - vel.z) * wRel;
     }
 
-    vec2 pSub = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
-    float baseJitter = clamp((c * pSub.x + s * pSub.y) * 0.75, -1.0, 1.0) * 130.0;
-    float subLo = max(uLowLayer.x - 260.0 + baseJitter, 420.0);
-    float subHi = max(uLowLayer.x - 40.0 + baseJitter, subLo + 220.0);
-    float subCloud = 1.0 - sstep(subLo, subHi, yc);
-    rh_tgt = mix(rh_tgt, min(rh_tgt, 0.82), subCloud);
+    // Fase 2.4: relajación térmica interior separada de la capa esponja
+    float thRelax = max(1.0 - DT_SIM * uThetaRelaxRate, 0.0);
+    th_p = clamp(th_p * thRelax * (1.0 - topSp) * (1.0 - 0.35 * latSp), -THETA_P_CLAMP, THETA_P_CLAMP);
 
-    float edgeD = float(min(min(gid.x, GRID.x - 1 - gid.x), min(gid.z, GRID.z - 1 - gid.z)));
-    float latSp = 1.0 - sstep(0.0, 4.5, edgeD);
-    float topSp = 0.24 * sstep(DOMAIN.y - 950.0, DOMAIN.y, yc);
+    // Fase 2.3: flotabilidad respecto al estado base explícito (theta0, qv0_base)
+    float buoy = G_ACCEL * (th_p / max(th0, 200.0) + 0.608 * (qv - qv0_base) - qc - qi - qr);
+    float wDamp = 1.0 + DT_SIM * uWDampRate;
+    vel.y = (vel.y + clamp(buoy, -BUOY_CLAMP, BUOY_CLAMP) * DT_SIM) * (1.0 - topSp) * (1.0 - 0.45 * latSp) / wDamp;
 
-    float qswLoc = qsatWater(clamp((th0 + th_p) * exner, 190.0, 330.0), pHpa);
-    float qt_tgt = min(rh_tgt, 1.0) * qswLoc + max(rh_tgt - 1.0, 0.0) * qvs0;
-    float qRate = mix(DT_SIM / TAU_Q, 0.38, latSp);
-    float dQt = (qt_tgt - (qv + qc + qi)) * qRate;
-    if (dQt >= 0.0) {
-        qv += dQt;
-    } else {
-        float dry = -dQt;
-        float qCond = qc + qi;
-        if (rh_tgt < 0.93 && qCond > 1e-6) {
-            float cut = min(qCond, dry * 0.42);
-            float fC = qc / qCond;
-            qc -= cut * fC;
-            qi -= cut * (1.0 - fC);
-            dry -= cut;
-        }
-        qv = max(qv - dry, 0.0);
-    }
-    th_p = clamp(th_p * (1.0 - DT_SIM / 360.0) * (1.0 - topSp) * (1.0 - 0.35 * latSp), -10.0, 10.0);
-
-    float wRel = mix(windW * (DT_SIM / TAU_WIND), 0.45, latSp);
-    vel.x += (U_tgt - vel.x) * wRel;
-    vel.z += (W_tgt - vel.z) * wRel;
-    float buoy = G_ACCEL * (th_p / max(th0, 200.0) + 0.608 * (qv - rh_env * qvs0) - qc - qi - qr);
-    vel.y = (vel.y + clamp(buoy, -0.25, 0.25) * DT_SIM) * (1.0 - topSp) * (1.0 - 0.45 * latSp) / (1.0 + DT_SIM / 95.0);
-
-    if (nearG) {
+    if (uForcingEnable == 1 && nearG) {
         ivec2 xl = ivec2(max(gid.x - 1, 0), gid.z), xr = ivec2(min(gid.x + 1, GRID.x - 1), gid.z);
         ivec2 zd = ivec2(gid.x, max(gid.z - 1, 0)), zu = ivec2(gid.x, min(gid.z + 1, GRID.z - 1));
         float dhdx = (terrainAtCell(xr, GRID.xz, uTerrainTex) - terrainAtCell(xl, GRID.xz, uTerrainTex)) / (float(xr.x - xl.x) * CELL.x);
@@ -817,7 +857,7 @@ void main() {
     }
     if (gid.y == GRID.y - 1) vel.y = 0.0;
 
-    imageStore(uVelOut, gid, vec4(clamp(vel.x, -36.0, 36.0), clamp(vel.y, -10.0, 10.0), clamp(vel.z, -36.0, 36.0), 0.0));
+    imageStore(uVelOut, gid, vec4(clamp(vel.x, -UV_CLAMP, UV_CLAMP), clamp(vel.y, -W_CLAMP, W_CLAMP), clamp(vel.z, -UV_CLAMP, UV_CLAMP), 0.0));
     imageStore(uThermoOut, gid, vec4(th_p, qv, qc, qi));
     imageStore(uPrecipOut, gid, vec4(qr, 0.0, 0.0, 0.0));
 }
@@ -843,6 +883,7 @@ void main() {
 CS_VORT_DIV = CS_COMMON + """
 uniform sampler3D uVelIn, uVortIn;
 uniform sampler2D uTerrainTex;
+uniform float uVortEps;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(r32f,    binding = 1) writeonly uniform image3D uRhsOut;
 float fwm(ivec3 c) { return texelFetch(uVortIn, clamp(c, ivec3(0), GRID - 1), 0).w; }
@@ -861,7 +902,7 @@ void main() {
     vec3 gr = vec3((fwm(g+ivec3(1,0,0))-fwm(g-ivec3(1,0,0)))/(2.0*CELL.x),
                    (fwm(g+ivec3(0,1,0))-fwm(g-ivec3(0,1,0)))/(2.0*CELL.y),
                    (fwm(g+ivec3(0,0,1))-fwm(g-ivec3(0,0,1)))/(2.0*CELL.z));
-    vel += (DT_SIM * VORT_EPS * pow(CELL.x * CELL.y * CELL.z, 1.0 / 3.0)) * cross(gr / (length(gr) + 1e-10), w);
+    if (uVortEps > 0.0) vel += (DT_SIM * uVortEps * pow(CELL.x * CELL.y * CELL.z, 1.0 / 3.0)) * cross(gr / (length(gr) + 1e-10), w);
     if (g.y == GRID.y - 1) vel.y = 0.0;
     float div = (fvo(g+ivec3(1,0,0)).x - fvo(g-ivec3(1,0,0)).x)/(2.0*CELL.x)
               + (fvo(g+ivec3(0,1,0)).y - fvo(g-ivec3(0,1,0)).y)/(2.0*CELL.y)
@@ -1813,7 +1854,7 @@ class GPUCloudObservatory:
         self.t_noise.filter = (moderngl.LINEAR, moderngl.LINEAR)
         self.t_noise.repeat_x = self.t_noise.repeat_y = self.t_noise.repeat_z = True
 
-        self.t_env = ctx.texture((NY, 2), 4, dtype="f4")
+        self.t_env = ctx.texture((NY, 3), 4, dtype="f4")
         self.t_probe = ctx.texture((NY, 2), 4, dtype="f4")
         self.t_cover = ctx.texture((16, 16), 4, dtype="f4")
         self.t_dummy_hud = ctx.texture((1, 1), 4, bytes(4))
@@ -1886,6 +1927,15 @@ class GPUCloudObservatory:
         self.sim_cover = (atmos.low, atmos.mid)
         self.upper_wind_dir = (1.0, 0.0)
         self.use_goes = True
+        self.forcing_enabled = True
+        self.damping_enabled = True
+        self.sponge_enabled = True
+        self.microphysics_enabled = True
+        self.tau_theta_relax: float | None = TAU_THETA_RELAX
+        self.tau_w_damp: float | None = TAU_W_DAMP
+        self.diff_vel = DIFF_VEL
+        self.diff_th = DIFF_TH
+        self.vort_eps = VORT_EPS
         self.atmos = atmos
         self.set_atmos(atmos, reinit=True)
 
@@ -1935,9 +1985,24 @@ class GPUCloudObservatory:
         self.cirrus_thr = float(np.quantile(self.cirrus_samples, 1.0 - min(max(a.high, 0.0), 1.0)))
         self.bias = [0.0, 0.0]
 
-        env = np.zeros((2, NY, 4), dtype=np.float32)
+        # Fase 2.2: d(theta0)/dz con diferencias centradas en el interior y unilaterales en extremos
+        dth0_dz = np.empty_like(th0)
+        dth0_dz[1:-1] = (th0[2:] - th0[:-2]) / (2.0 * DY)
+        dth0_dz[0] = (th0[1] - th0[0]) / DY
+        dth0_dz[-1] = (th0[-1] - th0[-2]) / DY
+        # Fase 2.3: estado base explícito de vapor qv0_base sin recorte artificial de 0.81
+        rh0_base = np.clip(np.interp(y, a.z_agl, a.rh_pct) / 100.0, 0.0, 1.0)
+        qv0_base = rh0_base * qvs0
+        rho0 = (p0 * 100.0) / (RD * T0 * (1.0 + 0.608 * qv0_base))
+        self.th0_prof = th0.copy()
+        self.dth0_dz_prof = dth0_dz.copy()
+        self.qv0_base_prof = qv0_base.copy()
+        self.rho0_prof = rho0.copy()
+
+        env = np.zeros((3, NY, 4), dtype=np.float32)
         env[0, :, 0], env[0, :, 1], env[0, :, 2], env[0, :, 3] = p0, exner, th0, qvs0
         env[1, :, 0], env[1, :, 1], env[1, :, 2], env[1, :, 3] = self.U_prof, self.W_prof, np.minimum(rh_env, 0.81), wind_weight
+        env[2, :, 0], env[2, :, 1], env[2, :, 2], env[2, :, 3] = dth0_dz, qv0_base, rho0, 0.0
         self.t_env.write(env.tobytes())
         self.t_goes.write(a.goes_local_rgba.tobytes())
         self.t_goes_reg.write(a.goes_reg_rg.tobytes())
@@ -1958,6 +2023,7 @@ class GPUCloudObservatory:
         set_uniforms(self.cs_init, {
             "uEnvTex": 0, "uTerrainTex": 1, "uPatternTex": 2, "uGoesTex": 3,
             "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uCapeNorm": self.cape_norm,
+            "uForcingEnable": 1 if self.forcing_enabled else 0,
         })
         self.vel[self.vi].bind_to_image(0, read=False, write=True)
         self.thermo[self.ti].bind_to_image(1, read=False, write=True)
@@ -2033,7 +2099,14 @@ class GPUCloudObservatory:
             "uBias": (self.bias[0], self.bias[1]), "uPhase": self.phase,
             "uSunUp": float(sun_up), "uPrecipBoost": float(p_boost),
             "uLift": float(self.lift), "uCapeNorm": float(self.cape_norm),
-            "uUseGoes": 1 if self.use_goes else 0,
+            "uUseGoes": 1 if (self.use_goes and self.forcing_enabled) else 0,
+            "uForcingEnable": 1 if self.forcing_enabled else 0,
+            "uSpongeEnable": 1 if self.sponge_enabled else 0,
+            "uMicroEnable": 1 if self.microphysics_enabled else 0,
+            "uThetaRelaxRate": float(1.0 / self.tau_theta_relax) if (self.damping_enabled and self.tau_theta_relax and self.tau_theta_relax > 0.0) else 0.0,
+            "uWDampRate": float(1.0 / self.tau_w_damp) if (self.damping_enabled and self.tau_w_damp and self.tau_w_damp > 0.0) else 0.0,
+            "uDiffVel": float(self.diff_vel) if self.damping_enabled else 0.0,
+            "uDiffTh": float(self.diff_th) if self.damping_enabled else 0.0,
         })
         self.vel[vn].bind_to_image(0, read=False, write=True)
         self.thermo[tn].bind_to_image(1, read=False, write=True)
@@ -2048,7 +2121,10 @@ class GPUCloudObservatory:
 
         vn = 1 - self.vi
         self.vel[self.vi].use(0); self.vort.use(1); self.t_terrain.use(2)
-        set_uniforms(self.cs_vort_div, {"uVelIn": 0, "uVortIn": 1, "uTerrainTex": 2})
+        set_uniforms(self.cs_vort_div, {
+            "uVelIn": 0, "uVortIn": 1, "uTerrainTex": 2,
+            "uVortEps": float(self.vort_eps) if self.damping_enabled else 0.0,
+        })
         self.vel[vn].bind_to_image(0, read=False, write=True)
         self.rhs.bind_to_image(1, read=False, write=True)
         self._run_fine(self.cs_vort_div)
@@ -2080,7 +2156,7 @@ class GPUCloudObservatory:
         self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * DT_SIM) % 1.0
         self.phase = (self.phase + DT_SIM / 2200.0) % (2.0 * math.pi)
         self.step_count += 1
-        if self.step_count % 6 == 0:
+        if self.forcing_enabled and self.step_count % 6 == 0:
             self.update_cover_feedback()
         return (time.perf_counter() - t0) * 1000.0
 
@@ -2131,7 +2207,7 @@ class GPUCloudObservatory:
         vel = np.frombuffer(self.vel[self.vi].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
         thermo = np.frombuffer(self.thermo[self.ti].read(), dtype=np.float32).reshape(NZ, NY, NX, 4)
         precip = np.frombuffer(self.precip[self.ri].read(), dtype=np.float32).reshape(NZ, NY, NX)
-        env = np.frombuffer(self.t_env.read(), dtype=np.float32).reshape(2, NY, 4)
+        env = np.frombuffer(self.t_env.read(), dtype=np.float32).reshape(3, NY, 4)
         return {"vel": vel, "thermo": thermo, "precip": precip, "env": env}
 
     def compute_diagnostics(self) -> dict:
@@ -2229,11 +2305,35 @@ class GPUCloudObservatory:
         mid_col = np.max(q_cond[:, split_y:NY - 1, :], axis=1) > CLOUD_VISIBLE
         tot_col = low_col | mid_col
 
+        # Fase 2.5: conteo de celdas fluidas que alcanzan los recortes activos y los antiguos (±10 K, ±0.25 m/s^2)
+        qv0_3d = env[2, :, 1][None, :, None]
+        buoy_3d = G_ACCEL * (
+            th_p / np.maximum(th0[None, :, None], 200.0) + 0.608 * (qv - qv0_3d) - qc - qi - qr
+        )
+        eps_c = 1e-4
+        clamps = {
+            "limits": {
+                "theta_p_k": float(THETA_P_CLAMP),
+                "buoyancy_ms2": float(BUOY_CLAMP),
+                "uv_ms": float(UV_CLAMP),
+                "w_ms": float(W_CLAMP),
+            },
+            "theta_p_hits": int(np.sum(np.abs(th_p[fluid]) >= THETA_P_CLAMP - eps_c)),
+            "theta_p_ge_10k": int(np.sum(np.abs(th_p[fluid]) >= 10.0 - eps_c)),
+            "buoyancy_hits": int(np.sum(np.abs(buoy_3d[fluid]) >= BUOY_CLAMP - eps_c)),
+            "buoyancy_ge_025": int(np.sum(np.abs(buoy_3d[fluid]) >= 0.25 - eps_c)),
+            "uv_hits": int(np.sum((np.abs(u[fluid]) >= UV_CLAMP - eps_c) | (np.abs(v[fluid]) >= UV_CLAMP - eps_c))),
+            "w_hits": int(np.sum(np.abs(w[fluid]) >= W_CLAMP - eps_c)),
+            "max_abs_theta_p_k": float(np.max(np.abs(th_p[fluid]))) if n_fluid else 0.0,
+            "max_abs_buoyancy_ms2": float(np.max(np.abs(buoy_3d[fluid]))) if n_fluid else 0.0,
+        }
+
         has_nan = bool(
             np.isnan(vel).any() or np.isnan(thermo).any() or np.isnan(qr).any()
         )
 
         return {
+            "clamps": clamps,
             "grid": {"nx": NX, "ny": NY, "nz": NZ, "dx_m": DX, "dy_m": DY, "dz_m": DZ, "n_fluid": n_fluid},
             "step_count": int(self.step_count),
             "has_nan": has_nan,
