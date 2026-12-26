@@ -2575,6 +2575,39 @@ class GPUCloudObservatory:
         mass_div = (fx_p - fx_m) / self.dx + (fy_p - fy_m) / self.dy + (fz_p - fz_m) / self.dz
         mass_div_f = mass_div[fluid]
 
+        # Fase 4.2: divergencia másica con interpolación de caras Rhie-Chow (acopla grad_1h(p) compacto con Poisson)
+        pres = np.frombuffer(self.pres.read(), dtype=np.float32).reshape(self.nz, self.ny, self.nx).astype(np.float64)
+        p_xp = np.concatenate([pres[:, :, 1:], np.zeros((self.nz, self.ny, 1), dtype=np.float64)], axis=2)
+        p_xm = np.concatenate([np.zeros((self.nz, self.ny, 1), dtype=np.float64), pres[:, :, :-1]], axis=2)
+        p_yp = np.concatenate([pres[:, 1:, :], np.zeros((self.nz, 1, self.nx), dtype=np.float64)], axis=1)
+        p_ym = np.concatenate([np.zeros((self.nz, 1, self.nx), dtype=np.float64), pres[:, :-1, :]], axis=1)
+        p_zp = np.concatenate([pres[1:, :, :], np.zeros((1, self.ny, self.nx), dtype=np.float64)], axis=0)
+        p_zm = np.concatenate([np.zeros((1, self.ny, self.nx), dtype=np.float64), pres[:-1, :, :]], axis=0)
+
+        gxp = np.where(fl_xp, (p_xp - pres) / self.dx, 0.0)
+        gxm = np.where(fl_xm, (pres - p_xm) / self.dx, 0.0)
+        gyp = np.where(fl_yp, (p_yp - pres) / self.dy, 0.0)
+        gym = np.where(fl_ym, (pres - p_ym) / self.dy, 0.0)
+        gzp = np.where(fl_zp, (p_zp - pres) / self.dz, 0.0)
+        gzm = np.where(fl_zm, (pres - p_zm) / self.dz, 0.0)
+        gx, gy, gz = 0.5 * (gxp + gxm), 0.5 * (gyp + gym), 0.5 * (gzp + gzm)
+
+        gx_xp = np.concatenate([gx[:, :, 1:], gx[:, :, -1:]], axis=2)
+        gx_xm = np.concatenate([gx[:, :, :1], gx[:, :, :-1]], axis=2)
+        gy_yp = np.concatenate([gy[:, 1:, :], np.zeros((self.nz, 1, self.nx), dtype=np.float64)], axis=1)
+        gy_ym = np.concatenate([np.zeros((self.nz, 1, self.nx), dtype=np.float64), gy[:, :-1, :]], axis=1)
+        gz_zp = np.concatenate([gz[1:, :, :], gz[-1:, :, :]], axis=0)
+        gz_zm = np.concatenate([gz[:1, :, :], gz[:-1, :, :]], axis=0)
+
+        rc_fx_p = np.where(fl_xp, fx_p - (gxp - 0.5 * (gx + gx_xp)), 0.0)
+        rc_fx_m = np.where(fl_xm, fx_m - (gxm - 0.5 * (gx + gx_xm)), 0.0)
+        rc_fy_p = np.where(fl_yp, fy_p - (gyp - 0.5 * (gy + gy_yp)), 0.0)
+        rc_fy_m = np.where(fl_ym, fy_m - (gym - 0.5 * (gy + gy_ym)), 0.0)
+        rc_fz_p = np.where(fl_zp, fz_p - (gzp - 0.5 * (gz + gz_zp)), 0.0)
+        rc_fz_m = np.where(fl_zm, fz_m - (gzm - 0.5 * (gz + gz_zm)), 0.0)
+        rc_mass_div = (rc_fx_p - rc_fx_m) / self.dx + (rc_fy_p - rc_fy_m) / self.dy + (rc_fz_p - rc_fz_m) / self.dz
+        rc_mass_div_f = rc_mass_div[fluid]
+
         cfl_3d = self.dt_sim * (np.abs(u) / self.dx + np.abs(w) / self.dy + np.abs(v) / self.dz)
         cfl_max = float(np.max(cfl_3d[fluid])) if n_fluid else 0.0
 
@@ -2711,6 +2744,9 @@ class GPUCloudObservatory:
                 "mass_l2_kg_m3_s": float(np.linalg.norm(mass_div_f)) if n_fluid else 0.0,
                 "mass_rms_kg_m3_s": float(np.sqrt(np.mean(mass_div_f ** 2))) if n_fluid else 0.0,
                 "mass_max_abs_kg_m3_s": float(np.max(np.abs(mass_div_f))) if n_fluid else 0.0,
+                "rhie_chow_mass_l2_kg_m3_s": float(np.linalg.norm(rc_mass_div_f)) if n_fluid else 0.0,
+                "rhie_chow_mass_rms_kg_m3_s": float(np.sqrt(np.mean(rc_mass_div_f ** 2))) if n_fluid else 0.0,
+                "rhie_chow_mass_max_abs_kg_m3_s": float(np.max(np.abs(rc_mass_div_f))) if n_fluid else 0.0,
             },
             "water": {
                 "qv": _water_stats(qv),
