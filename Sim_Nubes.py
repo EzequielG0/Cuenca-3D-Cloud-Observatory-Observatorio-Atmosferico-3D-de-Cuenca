@@ -126,10 +126,23 @@ STEP_M, COARSE_MULT, FAR_M = 80.0, 3.0, 44_000.0
 FOV_Y = 66.0
 Z_NEAR, Z_FAR = 12.0, 95_000.0
 
-R_EFF_LIQ = 8.5e-6
-EXT_LIQ = 0.27 * (3.0 * 0.9 * 1e-3) / (2.0 * 1000.0 * R_EFF_LIQ)
-EXT_ICE = EXT_LIQ * 0.46
-EXT_RAIN = 0.0028
+# Fase 7.2: Constantes ópticas documentadas (unidades: m^-1 por g/kg de condensado)
+# Límite de óptica geométrica de Mie: sigma_ext = (3 * rho_air * q) / (2 * rho_w * r_eff)
+# con rho_air ~ 0.9 kg/m^3 (cota ~3.5 km ASL en Cuenca), rho_w = 1000 kg/m^3, r_eff = 8.5 um (rango 6-14 um).
+R_EFF_LIQ = 8.5e-6                                                      # [m] radio efectivo gotas nube
+EXT_LIQ_PHYS = (3.0 * 0.9 * 1e-3) / (2.0 * 1000.0 * R_EFF_LIQ)          # [m^-1/(g/kg)] ~0.1588 extinción física Mie
+EXT_ICE_PHYS = EXT_LIQ_PHYS * 0.46                                       # [m^-1/(g/kg)] ~0.0731 hielo (r_eff mayor ~18-25 um)
+# Factor estético 0.27: compensa la dispersión múltiple simplificada (dual-lobe) y celdas gruesas de 250 m
+# en modo estético para evitar bloques ópticamente opacos (rango empírico 0.20-0.40).
+EXT_LIQ_AESTHETIC_SCALE = 0.27
+EXT_LIQ = EXT_LIQ_AESTHETIC_SCALE * EXT_LIQ_PHYS                        # [m^-1/(g/kg)] ~0.0429 modo estético
+EXT_ICE = EXT_LIQ * 0.46                                                # [m^-1/(g/kg)] ~0.0197 modo estético
+EXT_RAIN = 0.0028                                                       # [m^-1/(g/kg)] lluvia (gotas ~0.5-1 mm)
+# Piso mínimo estético del esculpido Perlin-Worley (0.34 g/kg líquido, 0.24 g/kg hielo):
+# usado SOLO en modo estético (uRenderMode == 0); desactivado en modo físico (uRenderMode == 1).
+SCULPT_QL_FLOOR_GKG = 0.34
+SCULPT_QI_FLOOR_GKG = 0.24
+RENDER_MODES = ("aesthetic", "physical")
 SUN_INTENSITY, MOON_INTENSITY = 21.5, 0.36
 NOISE_N, NOISE_TILE_M, PATTERN_N = 64, 1350.0, 128
 HUD_W, HUD_H = 486, 276
@@ -604,6 +617,7 @@ GLSL_DEFINES = {
     "RAIN_FALL": f"{RAIN_FALL_MS:.3f}", "ICE_FALL": f"{ICE_FALL_MS:.3f}", "SURF_HEAT": f"{SURF_HEAT:.6f}",
     "CLOUD_VIS": f"{CLOUD_VISIBLE:.7f}",
     "EXT_LIQ": f"{EXT_LIQ:.6f}", "EXT_ICE": f"{EXT_ICE:.6f}", "EXT_RAIN": f"{EXT_RAIN:.6f}",
+        "EXT_LIQ_PHYS": f"{EXT_LIQ_PHYS:.6f}", "EXT_ICE_PHYS": f"{EXT_ICE_PHYS:.6f}",
     "SUN_I": f"{SUN_INTENSITY:.2f}", "NOISE_TILE": f"{NOISE_TILE_M:.1f}",
     "STEP_M": f"{STEP_M:.2f}", "COARSE": f"{COARSE_MULT:.2f}", "FAR_M": f"{FAR_M:.1f}",
     "MAX_STEPS": MAX_STEPS, "LIGHT_STEPS": LIGHT_STEPS, "HUD_W": HUD_W, "HUD_H": HUD_H,
@@ -1487,7 +1501,7 @@ uniform vec3 uDomain, uCamPos, uSunDir, uLightDir, uDrift, uNightSky;
 uniform mat3 uCamRot;
 uniform vec2 uTan;
 uniform float uBlend;
-uniform int uDetail;
+uniform int uDetail, uRenderMode;
 uniform sampler2D uLutR, uLutM;
 uniform sampler3D uCloudPrev, uCloudCurr, uNoise;
 
@@ -1507,22 +1521,30 @@ vec3 skyRadiance(vec3 d) {
     return textureLod(uLutR, uv, 0.0).rgb * ray + textureLod(uLutM, uv, 0.0).rgb * mie
          + uNightSky * (1.65 - clamp(d.y, 0.0, 1.0));
 }
+// Fase 7.1: Fuera del dominio fluido de 24 km x 24 km las nubes se desvanecen suavemente a 0
+// en el margen exterior (sin reflexión especular/espejo).
 vec3 sampleHyd(vec3 p) {
     if (p.y <= 0.0 || p.y >= uDomain.y) return vec3(0.0);
     vec2 rXZ = p.xz / uDomain.xz + 0.5;
-    vec2 uMir = 1.0 - abs(mod(rXZ, 2.0) - 1.0);
+    float edgeDist = max(abs(rXZ.x - 0.5), abs(rXZ.y - 0.5));
+    if (edgeDist >= 0.5) return vec3(0.0);
+    float latFade = 1.0 - smoothstep(0.45, 0.50, edgeDist);
     vec2 pad = 0.5 / vec2(float(NX), float(NZ));
-    uMir = clamp(uMir, pad, 1.0 - pad);
-    vec3 uvw = vec3(uMir.x, p.y / uDomain.y, uMir.y);
+    vec2 uvXZ = clamp(rXZ, pad, 1.0 - pad);
+    vec3 uvw = vec3(uvXZ.x, p.y / uDomain.y, uvXZ.y);
     vec3 hyd = mix(textureLod(uCloudPrev, uvw, 0.0).rgb, textureLod(uCloudCurr, uvw, 0.0).rgb, uBlend);
     float topFade = 1.0 - smoothstep(uDomain.y - 450.0, uDomain.y - 30.0, p.y);
-    return hyd * topFade;
+    return hyd * topFade * latFade;
 }
-// Esculpido volumétrico multi-octava Perlin-Worley con domain warping turbulento
+// Fase 7.2: Separación explícita entre modo físico (uRenderMode == 1, extinción Mie pura sin
+// esculpido ni piso 0.34 g/kg) y modo estético (uRenderMode == 0, factor 0.27 + Perlin-Worley).
 vec2 cloudSigmas(vec3 p, bool fine) {
     vec3 hyd = sampleHyd(p);
     float ql = hyd.x, qi = hyd.y;
     if (ql + qi < 0.004) return vec2(0.0);
+    if (uRenderMode == 1) {
+        return vec2(ql * EXT_LIQ_PHYS, qi * EXT_ICE_PHYS);
+    }
     if (fine && uDetail == 1) {
         vec3 pW = (p - uDrift) / NOISE_TILE;
         vec4 n = textureLod(uNoise, pW, 0.0);
@@ -3212,6 +3234,7 @@ def run_headless(
     cam_pitch: float | None = None,
     mode: str = "assimilation",
     time_scale: float = DEFAULT_TIME_SCALE,
+    render_mode: str = "aesthetic",
     metrics_out: str | None = None,
     capture_out: str | None = None,
 ) -> dict:
@@ -3276,7 +3299,7 @@ def run_headless(
                 uniforms.update({
                     "uDomain": (LX, LY, LZ), "uCamPos": camera.pos,
                     "uCamRot": np.vstack((right, up, -fwd)), "uTan": (tan_y * aspect, tan_y),
-                    "uBlend": 1.0, "uDetail": int(detail),
+                    "uBlend": 1.0, "uDetail": int(detail), "uRenderMode": 1 if render_mode == "physical" else 0,
                     "uDrift": drift, "uCirrusDrift": cirrus_drift,
                     "uCirrusCover": float(engine.atmos.high), "uCirrusThr": float(engine.cirrus_thr),
                     "uTime": float(sim_t % 1000.0),
@@ -3379,6 +3402,8 @@ def main() -> None:
                     help="Modo de simulación: free (libre sin nudging), assimilation (Obs+GOES), artistic (manual)")
     ap.add_argument("--time-scale", type=float, default=DEFAULT_TIME_SCALE,
                     help="Aceleración del tiempo simulado respecto al tiempo real (defecto: 91x)")
+    ap.add_argument("--render-mode", type=str, choices=RENDER_MODES, default="aesthetic",
+                    help="Modo óptico de nubes: aesthetic (0.27+esculpido) o physical (Mie puro)")
     ap.add_argument("--metrics-out", type=str, help="Ruta JSON donde guardar métricas de diagnóstico headless")
     ap.add_argument("--capture-out", type=str, help="Ruta PNG donde guardar captura de referencia headless")
     args = ap.parse_args()
@@ -3418,6 +3443,7 @@ def main() -> None:
             temporal=not args.no_temporal,
             mode=args.mode,
             time_scale=args.time_scale,
+            render_mode=args.render_mode,
             metrics_out=args.metrics_out,
             capture_out=args.capture_out,
         )
@@ -3489,6 +3515,7 @@ def main() -> None:
 
     clock = pygame.time.Clock()
     temporal, scale, detail, show_hud = True, 0.75, True, True
+    render_mode = args.render_mode
     probe_follow_cam = False
     paused = mouse_locked = dragging = False
     running, capture_path = True, None
@@ -3569,6 +3596,10 @@ def main() -> None:
                     camera.pos[1] = max(camera.pos[1], engine.terrain_height_at(camera.pos[0], camera.pos[2]) + 140.0)
                 elif k == pygame.K_p:
                     capture_path = f"cuenca_obs_{datetime.now():%Y%m%d_%H%M%S}.png"
+                elif k == pygame.K_k:
+                    render_mode = "physical" if render_mode == "aesthetic" else "aesthetic"
+                    engine.hist_valid = False
+                    print(f"[Render] Modo óptico -> {render_mode.upper()}")
                 elif k == pygame.K_n:
                     idx = (SIM_MODES.index(engine.sim_mode) + 1) % len(SIM_MODES)
                     engine.set_mode(SIM_MODES[idx], reinit=False)
@@ -3649,7 +3680,7 @@ def main() -> None:
             "uDomain": (LX, LY, LZ), "uCamPos": camera.pos,
             "uCamRot": np.vstack((right, up, -fwd)), "uTan": (tan_y * aspect, tan_y),
             "uBlend": float(min(max(phys_accum / phys_interval, 0.0), 1.0)),
-            "uDetail": int(detail), "uDrift": drift, "uCirrusDrift": cirrus_drift,
+            "uDetail": int(detail), "uRenderMode": 1 if render_mode == "physical" else 0, "uDrift": drift, "uCirrusDrift": cirrus_drift,
             "uCirrusCover": float(engine.atmos.high), "uCirrusThr": float(engine.cirrus_thr),
             "uTime": float((time.perf_counter() - started) % 1000.0),
         })
