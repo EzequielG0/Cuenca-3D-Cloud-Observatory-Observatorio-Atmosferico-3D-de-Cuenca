@@ -371,11 +371,16 @@ class GPUCloudObservatory(ObservatoryRenderMixin):
         cs.run((self.cnx + WG_X - 1) // WG_X, (self.cny + WG_Y - 1) // WG_Y, (self.cnz + WG_Z - 1) // WG_Z)
         self.ctx.memory_barrier()
 
+    def _precip_boost(self) -> float:
+        """Factor [0, 1] de refuerzo de autoconversión y condensado: 0 en régimen seco/traza (<= 0.10 mm/h)."""
+        return float(np.clip((self.atmos.precip_mm - 0.10) / 1.5, 0.0, 1.0))
+
     def _init_fields_gpu(self) -> None:
         self.t_env.use(0); self.t_terrain.use(1); self.t_pattern.use(2); self.t_goes.use(3)
         set_uniforms(self.cs_init, {
             "uEnvTex": 0, "uTerrainTex": 1, "uPatternTex": 2, "uGoesTex": 3,
             "uLowLayer": self.low_layer, "uMidLayer": self.mid_layer, "uCapeNorm": self.cape_norm,
+            "uPrecipBoost": self._precip_boost(),
             "uForcingEnable": 1 if self.forcing_enabled else 0,
             "uNudgeEnable": 1 if (self.forcing_enabled and self.nudge_enabled) else 0,
             "uUseGoes": 1 if (self.forcing_enabled and self.nudge_enabled and self.use_goes) else 0,
@@ -468,8 +473,8 @@ class GPUCloudObservatory(ObservatoryRenderMixin):
         low_now, mid_now = float(arr[..., 0].mean()), float(arr[..., 1].mean())
         self.sim_cover = (low_now, mid_now)
         if self.cover_feedback_enabled and self.nudge_enabled and self.forcing_enabled:
-            self.bias[0] = float(np.clip(self.bias[0] + 0.028 * (self.atmos.low - low_now), -0.08, 0.24))
-            self.bias[1] = float(np.clip(self.bias[1] + 0.028 * (self.atmos.mid - mid_now), -0.08, 0.24))
+            self.bias[0] = float(np.clip(self.bias[0] + 0.18 * (self.atmos.low - low_now), -1.2, 1.2))
+            self.bias[1] = float(np.clip(self.bias[1] + 0.18 * (self.atmos.mid - mid_now), -1.2, 1.2))
         else:
             self.bias = [0.0, 0.0]
 
@@ -505,7 +510,7 @@ class GPUCloudObservatory(ObservatoryRenderMixin):
         vn, tn, rn = 1 - self.vi, 1 - self.ti, 1 - self.ri
         self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2)
         self.t_env.use(3); self.t_terrain.use(4); self.t_pattern.use(5); self.t_goes.use(6)
-        p_boost = min(self.atmos.precip_mm * 1.4, 1.0) if self.atmos.precip_mm > 0.02 else 0.0
+        p_boost = self._precip_boost()
         set_uniforms(self.cs_forces, {
             "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uEnvTex": 3, "uTerrainTex": 4,
             "uPatternTex": 5, "uGoesTex": 6,
@@ -727,7 +732,7 @@ class GPUCloudObservatory(ObservatoryRenderMixin):
         th_orig_bytes = self.thermo[self.ti].read()
         qr_orig_bytes = self.precip[self.ri].read()
 
-        p_boost = min(self.atmos.precip_mm * 1.4, 1.0) if self.atmos.precip_mm > 0.02 else 0.0
+        p_boost = self._precip_boost()
         base_u = {
             "uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uEnvTex": 3, "uTerrainTex": 4,
             "uPatternTex": 5, "uGoesTex": 6,

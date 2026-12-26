@@ -98,37 +98,68 @@ void main() {
         th_p += uDt * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
     }
 
-    // Fase 5.1 + 5.2: bloque de asimilación/forzamiento (desactivado en modo LIBRE):
-    //   (1) Máscara GOES-19 (uGoesTex), (2) Patrones procedurales 2D (uPatternTex),
-    //   (3) Controlador integral de cobertura (uBias de CS_COVER),
-    //   (4) Nudging de humedad total (TAU_Q) y viento horizontal interior (TAU_WIND).
+    // Bloque de asimilación/forzamiento (desactivado en modo LIBRE):
+    //   - Preserva rh_env en cielo despejado (no humedece capas secas 2-6 km).
+    //   - Separa capas bajas (< 3 km) y medias (>= 3 km) con espesor físico acotado en GOES-19.
+    //   - Acota el condensado objetivo (qCap < Q_AUTO sin precipitación significativa).
+    //   - Secado simétrico cuando qt > qt_tgt (elimina condensado sobrante sin trinquete).
     if (uForcingEnable == 1 && uNudgeEnable == 1) {
-        float c = cos(uPhase), s = sin(uPhase), rh_tgt = rh_env;
+        float c = cos(uPhase), s = sin(uPhase);
         vec4 goes = textureLod(uGoesTex, gisUV, 0.0);
-        if (uUseGoes == 1 && goes.r < 0.25) {
-            rh_tgt = min(rh_tgt, 0.78);
-        } else if (uUseGoes == 1 && goes.g > 0.35 && goes.b > 450.0) {
+        float qCap = mix(0.36e-3, 0.92e-3, clamp(uPrecipBoost, 0.0, 1.0));
+        float cloudW = 0.0;
+        float qCondTgt = 0.0;
+
+        if (uLowLayer.z > 0.02) {
             vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
-            float gPat = c * pL.x + s * pL.y;
-            float base = clamp(min(uLowLayer.x, goes.b - 550.0), 550.0, 2200.0);
-            float top = clamp(goes.b + 160.0 * gPat, base + 380.0, DOMAIN.y - 350.0);
-            float win = sstep(base - 180.0, base + 140.0, yc) * (1.0 - sstep(top - 160.0, top + 200.0, yc));
-            rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * (0.40 + 0.80 * goes.a + 0.35 * gPat) + uBias.x), win);
-        } else {
-            float satB = (uUseGoes == 1) ? (0.25 * goes.a) : 0.0;
-            if (uLowLayer.z > 0.02) {
-                vec2 pL = textureLod(uPatternTex, fract(uv - uShiftLow), 0.0).rg;
-                float exc = (c * pL.x + s * pL.y + satB) - uLowLayer.w;
-                float top = uLowLayer.x + uLowLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
-                float win = sstep(uLowLayer.x - 160.0, uLowLayer.x + 120.0, yc) * (1.0 - sstep(top - 140.0, top + 200.0, yc));
-                rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.x), win);
+            float gL = c * pL.x + s * pL.y;
+            float satL = 0.0;
+            bool goesLow = (uUseGoes == 1 && goes.g > 0.35 && goes.b > 450.0 && goes.b < 3000.0);
+            if (uUseGoes == 1) {
+                if (goes.r < 0.25) satL = -0.65;
+                else if (goesLow)  satL = 0.35 * goes.a;
             }
-            if (uMidLayer.z > 0.02) {
-                vec2 pM = textureLod(uPatternTex, fract(uv - uShiftMid), 0.0).ba;
-                float exc = (c * pM.x + s * pM.y + satB) - uMidLayer.w;
-                float top = uMidLayer.x + uMidLayer.y * (0.55 + 0.85 * clamp(exc / 1.4, 0.0, 1.0));
-                float win = sstep(uMidLayer.x - 200.0, uMidLayer.x + 120.0, yc) * (1.0 - sstep(top - 160.0, top + 220.0, yc));
-                rh_tgt = mix(rh_tgt, max(rh_tgt, 1.0 + 0.85 * NUDGE_AMP * clamp(exc, -0.75, 1.65) + uBias.y), win);
+            float excL = (gL + satL) - uLowLayer.w + uBias.x;
+            if (excL > 0.0) {
+                float baseL = clamp(uLowLayer.x, 550.0, 2300.0);
+                float topL = min(max(baseL + uLowLayer.y * (0.70 + 0.65 * clamp(excL / 1.2, 0.0, 1.0)), baseL + 1.8 * CELL.y), 2920.0);
+                if (goesLow) {
+                    topL = clamp(goes.b + 100.0 * gL, baseL + max(280.0, 1.6 * CELL.y), 2920.0);
+                }
+                float rL = 0.35 * CELL.y;
+            float winL = sstep(baseL - rL, baseL + rL, yc) * (1.0 - sstep(topL - rL, topL + rL, yc));
+                float mL = sstep(0.0, 0.22, excL) * winL;
+                cloudW = max(cloudW, mL);
+                qCondTgt = max(qCondTgt, mL * qCap * (0.45 + 0.55 * clamp(excL / 1.2, 0.0, 1.0)));
+            }
+        }
+
+        if (uMidLayer.z > 0.02) {
+            vec2 pM = textureLod(uPatternTex, fract(uv - uShiftMid), 0.0).ba;
+            float gM = c * pM.x + s * pM.y;
+            float satM = 0.0;
+            bool goesMid = (uUseGoes == 1 && goes.g > 0.35 && goes.b >= 3000.0);
+            if (uUseGoes == 1) {
+                if (goes.r < 0.25) satM = -0.75;
+                else if (goesMid)  satM = 0.35 * goes.a;
+                else               satM = -0.35;
+            }
+            float excM = (gM + satM) - uMidLayer.w + uBias.y;
+            if (excM > 0.0) {
+                float baseM, topM;
+                if (goesMid) {
+                    topM = clamp(goes.b + 120.0 * gM, 3350.0, DOMAIN.y - 350.0);
+                    float thickM = clamp(450.0 + 550.0 * goes.a + 850.0 * clamp(uPrecipBoost - 0.25, 0.0, 1.0), 420.0, 1600.0);
+                    baseM = max(topM - thickM, (uPrecipBoost > 0.45) ? uLowLayer.x : 3040.0);
+                } else {
+                    baseM = max(uMidLayer.x, 3040.0);
+                    topM = min(max(baseM + uMidLayer.y * (0.70 + 0.65 * clamp(excM / 1.2, 0.0, 1.0)), baseM + 1.8 * CELL.y), DOMAIN.y - 350.0);
+                }
+                float rM = 0.35 * CELL.y;
+            float winM = sstep(baseM - rM, baseM + rM, yc) * (1.0 - sstep(topM - rM, topM + rM, yc));
+                float mM = sstep(0.0, 0.22, excM) * winM;
+                cloudW = max(cloudW, mM);
+                qCondTgt = max(qCondTgt, mM * 0.90 * qCap * (0.45 + 0.55 * clamp(excM / 1.2, 0.0, 1.0)));
             }
         }
 
@@ -137,20 +168,25 @@ void main() {
         float subLo = max(uLowLayer.x - 260.0 + baseJitter, 420.0);
         float subHi = max(uLowLayer.x - 40.0 + baseJitter, subLo + 220.0);
         float subCloud = 1.0 - sstep(subLo, subHi, yc);
-        rh_tgt = mix(rh_tgt, min(rh_tgt, 0.82), subCloud);
+        cloudW *= (1.0 - subCloud);
+        qCondTgt *= (1.0 - subCloud);
 
         float qswLoc = qsatWater(clamp((th0 + th_p) * exner, 190.0, 330.0), pHpa);
-        float qt_tgt = min(rh_tgt, 1.0) * qswLoc + max(rh_tgt - 1.0, 0.0) * qvs0;
-        float qRate = mix(uDt / TAU_Q, 0.38, latSp);
+        float qvEnv = min(rh_env, 0.995) * qswLoc;
+        float satW = sstep(0.0, 0.25, cloudW);
+        float qt_tgt = mix(qvEnv, qswLoc, satW) + qCondTgt;
+        float tauQEff = mix(TAU_Q, 65.0, satW);
+        float qRate = mix(clamp(uDt / tauQEff, 0.0, 0.45), 0.38, latSp);
         float dQt = (qt_tgt - (qv + qc + qi)) * qRate;
         if (dQt >= 0.0) {
             qv += dQt;
         } else {
             float dry = -dQt;
             float qCond = qc + qi;
-            if (rh_tgt < 0.93 && qCond > 1e-6) {
-                float cut = min(qCond, dry * 0.42);
-                float fC = qc / qCond;
+            float excessCond = max(qCond - qCondTgt, 0.0);
+            if (excessCond > 1e-6) {
+                float cut = min(excessCond, dry);
+                float fC = qc / max(qCond, 1e-7);
                 qc = max(qc - cut * fC, 0.0);
                 qi = max(qi - cut * (1.0 - fC), 0.0);
                 dry -= cut;
