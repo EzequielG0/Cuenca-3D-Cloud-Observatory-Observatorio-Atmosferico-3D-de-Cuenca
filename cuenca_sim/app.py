@@ -56,7 +56,8 @@ from .data import (
 )
 from .hud import ObservatoryHUD
 from .render import Camera
-from .solver import GPUCloudObservatory, create_headless_context
+from .errors import OpenGLRequirementError
+from .solver import GPUCloudObservatory, create_headless_context, validate_opengl_context
 
 def run_headless(
     static_path: str,
@@ -233,6 +234,8 @@ def run_headless(
                 json.dump(result, fh, indent=2)
         return result
     finally:
+        if engine is not None:
+            engine.release()
         ctx.release()
 
 
@@ -332,7 +335,14 @@ def main() -> None:
     ):
         pygame.display.gl_set_attribute(attr, val)
     pygame.display.set_mode(WIN_SIZE, pygame.OPENGL | pygame.DOUBLEBUF | pygame.RESIZABLE)
-    ctx = moderngl.create_context(require=430)
+    try:
+        ctx = moderngl.create_context(require=430)
+        validate_opengl_context(ctx, min_version=430)
+    except Exception as exc:
+        pygame.quit()
+        raise OpenGLRequirementError(
+            f"No se pudo inicializar OpenGL 4.3 Core en la ventana gráfica: {exc}"
+        ) from exc
     print(f"[GPU] {ctx.info.get('GL_RENDERER', 'OpenGL')} | OpenGL {ctx.info.get('GL_VERSION', '')}")
 
     engine = GPUCloudObservatory(ctx, terrain_rgba, biomes_rgba, valley_asl, max_h, live_atmos)
@@ -572,4 +582,7 @@ def main() -> None:
                 f"Mod B/M {100*sc_l:.0f}/{100*sc_m:.0f}% | {describe_atmos(engine.atmos)}"
             )
 
+    hud.release()
+    engine.release()
+    ctx.release()
     pygame.quit()

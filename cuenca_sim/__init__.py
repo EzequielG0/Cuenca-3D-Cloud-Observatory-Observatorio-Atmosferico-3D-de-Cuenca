@@ -136,8 +136,9 @@ from .data import (
     sun_direction,
     sun_transmittance,
 )
+from .errors import CuencaSimError, InvalidDatasetError, NetworkDataError, OpenGLRequirementError
 from .hud import ObservatoryHUD
-from .render import Camera, ObservatoryRenderMixin, set_uniforms
+from .render import Camera, ObservatoryRenderMixin, reset_uniform_warning_cache, set_uniforms
 from .shaders import (
     CLOUD_FRAG,
     COMPOSITE_FRAG,
@@ -166,7 +167,7 @@ from .shaders import (
     load_shader,
     prep_glsl,
 )
-from .solver import GPUCloudObservatory, create_headless_context
+from .solver import GPUCloudObservatory, create_headless_context, validate_opengl_context
 
 __all__ = [
     "AtmosDataset",

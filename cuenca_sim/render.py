@@ -1,6 +1,7 @@
 """Pipeline de renderizado OpenGL 4.3 (LUT, cielo, terreno, nubes, temporal, composición) y cámara."""
 from __future__ import annotations
 
+import logging
 import math
 import os
 import time
@@ -30,11 +31,40 @@ if TYPE_CHECKING:
     from .solver import GPUCloudObservatory
 
 
-def set_uniforms(prog, values: dict) -> None:
-    """Asigna uniforms a un programa o compute shader de ModernGL."""
+logger = logging.getLogger("cuenca_sim.gl")
+_WARNED_MISSING_UNIFORMS: set[tuple[int, str]] = set()
+
+
+def reset_uniform_warning_cache() -> None:
+    """Limpia la caché de advertencias deduplicadas de `set_uniforms` (útil en pruebas)."""
+    _WARNED_MISSING_UNIFORMS.clear()
+
+
+def set_uniforms(
+    prog,
+    values: dict,
+    *,
+    warn_missing: bool = True,
+    prog_name: str | None = None,
+    ignore_missing: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """Asigna uniforms a un programa o compute shader de ModernGL.
+
+    Fase 8.3: en lugar de ignorar en silencio nombres inexistentes, registra una
+    advertencia (deduplicada por programa y nombre) y devuelve la lista de
+    uniforms ausentes.
+    """
+    missing: list[str] = []
     for name, val in values.items():
         u = prog.get(name, None)
         if u is None:
+            missing.append(name)
+            if warn_missing and (ignore_missing is None or name not in ignore_missing):
+                key = (id(prog), name)
+                if key not in _WARNED_MISSING_UNIFORMS:
+                    _WARNED_MISSING_UNIFORMS.add(key)
+                    label = prog_name or getattr(prog, "label", None) or type(prog).__name__
+                    logger.warning("Uniform '%s' no existe o fue optimizado en shader '%s'", name, label)
             continue
         if isinstance(val, np.ndarray):
             if val.size in (9, 16):
@@ -42,6 +72,7 @@ def set_uniforms(prog, values: dict) -> None:
                 continue
             val = tuple(float(v) for v in val)
         u.value = val
+    return missing
 
 
 class ObservatoryRenderMixin:
@@ -144,6 +175,7 @@ class ObservatoryRenderMixin:
         self.cloud_snap[self.ci].use(1)
         self.t_noise.use(2); self.t_lut[0].use(3); self.t_lut[1].use(4); self.t_terrain.use(5)
         common = {"uCloudPrev": 0, "uCloudCurr": 1, "uNoise": 2, "uLutR": 3, "uLutM": 4, "uTerrain": 5}
+        shared_keys = frozenset(common) | frozenset(uniforms)
 
         self.f_scene.use()
         self.ctx.viewport = (0, 0, size[0], size[1])
@@ -155,7 +187,7 @@ class ObservatoryRenderMixin:
             "uCirrusAlt": float(self.atmos.cirrus_alt_m),
             "uUpperWindDir": self.upper_wind_dir,
             "uUseGoes": 1 if self.use_goes else 0,
-        })
+        }, prog_name="sky_bg", ignore_missing=shared_keys)
         self.v_sky.render(vertices=3)
         t2 = _t_mark()
         if profile_passes:
@@ -164,7 +196,7 @@ class ObservatoryRenderMixin:
         self.ctx.enable(moderngl.DEPTH_TEST)
         self.ctx.depth_func = "<"
         self.t_biomes.use(6)
-        set_uniforms(self.p_terr, {**common, **uniforms, "uBiomes": 6, "uViewProj": view_proj.T})
+        set_uniforms(self.p_terr, {**common, **uniforms, "uBiomes": 6, "uViewProj": view_proj.T}, prog_name="terrain", ignore_missing=shared_keys)
         self.vao_terr.render(moderngl.TRIANGLES)
         self.ctx.disable(moderngl.DEPTH_TEST)
         t3 = _t_mark()
@@ -179,7 +211,7 @@ class ObservatoryRenderMixin:
             **common, **uniforms, "uScene": 6,
             "uTemporal": 1 if temporal else 0, "uBayerOff": bayer,
             "uFullSize": (float(size[0]), float(size[1])),
-        })
+        }, prog_name="cloud", ignore_missing=shared_keys)
         self.v_cloud.render(vertices=3)
         t4 = _t_mark()
         if profile_passes:
@@ -197,7 +229,7 @@ class ObservatoryRenderMixin:
                 "uPrevViewProj": prev_vp.T, "uBayerOff": bayer,
                 "uFullSize": (float(size[0]), float(size[1])),
                 "uHistValid": 1 if self.hist_valid else 0,
-            })
+            }, prog_name="temporal_resolve", ignore_missing=shared_keys)
             self.v_res.render(vertices=3)
             self.hi = hn
             self.hist_valid = True
@@ -224,6 +256,36 @@ class ObservatoryRenderMixin:
             prof["total_ms"] = (t6 - t_tot0) * 1000.0
             self.last_render_profile = prof
         self.frame_idx += 1
+
+    def _release_render_resources(self) -> None:
+        """Libera FBOs, texturas LUT, malla de terreno, VAOs y programas de renderizado."""
+        for obj in getattr(self, "fb_objs", ()):
+            try:
+                obj.release()
+            except Exception:
+                pass
+        self.fb_objs = []
+        self.fb_key = None
+
+        render_objs = [
+            getattr(self, "f_lut", None),
+            *getattr(self, "t_lut", ()),
+            getattr(self, "vao_terr", None),
+            getattr(self, "vbo_terr", None),
+            getattr(self, "ibo_terr", None),
+            getattr(self, "p_terr", None),
+            getattr(self, "v_lut", None), getattr(self, "p_lut", None),
+            getattr(self, "v_sky", None), getattr(self, "p_sky", None),
+            getattr(self, "v_cloud", None), getattr(self, "p_cloud", None),
+            getattr(self, "v_res", None), getattr(self, "p_res", None),
+            getattr(self, "v_comp", None), getattr(self, "p_comp", None),
+        ]
+        for obj in render_objs:
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
 
 
 class Camera:

@@ -23,6 +23,7 @@ class ObservatoryHUD:
         self.tex = ctx.texture((HUD_W, HUD_H), 4)
         self.tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self.cbh_m: float | None = None
+        self._released = False
 
     # Fase 7.3: Ecuación lidar elástica de retrodispersión atenuada (Platt 1973; O'Connor et al. 2004):
     #   beta_att(z) = beta(z) * exp(-2 * eta * integral_0^z sigma(z') dz')   [m^-1 sr^-1]
@@ -170,3 +171,21 @@ class ObservatoryHUD:
         s.blit(self.font_s.render(prof_cap[:38], True, (185, 205, 225)), (rx, ry + rh_px + 5))
 
         self.tex.write(pygame.image.tobytes(s, "RGBA", True))
+
+    def release(self) -> None:
+        """Libera la textura GPU del panel HUD de forma idempotente."""
+        if self._released:
+            return
+        self._released = True
+        tex = getattr(self, "tex", None)
+        if tex is not None:
+            try:
+                tex.release()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "ObservatoryHUD":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()

@@ -6,12 +6,14 @@ import os
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 import numpy as np
 
 from .config import CARDINALS, LIVE_NPZ, PIPELINE_SCRIPT, STATIC_NPZ
+from .errors import InvalidDatasetError, NetworkDataError
 from .constants import (
     EPS_GAS,
     ES_A_HPA,
@@ -189,7 +191,13 @@ def ensure_npz_exist(
                 "Coloca cuenca_data_pipeline.py en la misma carpeta y ejecútalo."
             )
         print("[Datos] Ejecutando cuenca_data_pipeline.py...")
-        subprocess.run([sys.executable, PIPELINE_SCRIPT], check=True)
+        try:
+            subprocess.run([sys.executable, PIPELINE_SCRIPT], check=True)
+        except (subprocess.CalledProcessError, OSError) as exc:
+            raise NetworkDataError(
+                f"Falló la actualización de datos en '{PIPELINE_SCRIPT}' (posible falta de red o servicio caído): {exc}. "
+                "Puedes ejecutar en modo offline con `--synthetic` o pasando `--static-npz` y `--live-npz` locales."
+            ) from exc
 
 
 def describe_npz_age(path: str, d=None, now_utc: datetime | None = None) -> tuple[float | None, str]:
@@ -221,9 +229,41 @@ def describe_npz_age(path: str, d=None, now_utc: datetime | None = None) -> tupl
     return age_min, f"{age_min / 60.0:.1f} h ({source_lbl})"
 
 
+REQUIRED_STATIC_KEYS = (
+    "elevation_agl", "urban_mask", "water_mask", "heat_weight",
+    "forest_mask", "paramo_mask", "albedo",
+)
+REQUIRED_LIVE_KEYS = (
+    "stamp", "goes_c13_file", "goes_cloud_mask", "goes_cth_agl_m", "goes_tau_opt",
+    "goes_tb_reg_k", "goes_ht_reg_asl_m", "goes_bcm_reg",
+    "z_agl_m", "p_hpa", "t_c", "td_c", "rh_pct", "u_ms", "v_ms",
+    "precip_mm", "cloud_low", "cloud_mid", "cloud_high",
+    "lcl_agl_m", "freeze_agl_m", "cape_jkg", "cin_jkg",
+)
+
+
+def _open_npz_checked(path: str, kind: str):
+    if not os.path.isfile(path):
+        raise InvalidDatasetError(f"Archivo {kind} no encontrado: '{path}'.")
+    try:
+        return np.load(path, allow_pickle=False)
+    except (OSError, zipfile.BadZipFile, ValueError, EOFError) as exc:
+        raise InvalidDatasetError(
+            f"Archivo {kind} inválido o corrupto ('{path}'): {exc}. "
+            "Regenera el archivo con cuenca_data_pipeline.py o synthetic_data.py."
+        ) from exc
+
+
 def load_static_gis(path: str = STATIC_NPZ) -> tuple[np.ndarray, np.ndarray, float, float]:
-    d = np.load(path)
+    d = _open_npz_checked(path, "GIS estático")
+    missing = [k for k in REQUIRED_STATIC_KEYS if k not in d]
+    if missing:
+        raise InvalidDatasetError(f"Archivo GIS estático '{path}' incompleto; faltan claves: {missing}.")
+    if "z_ref_asl" not in d and "valley_asl" not in d:
+        raise InvalidDatasetError(f"Archivo GIS estático '{path}' sin cota de referencia ('z_ref_asl' o 'valley_asl').")
     h_agl = d["elevation_agl"].astype(np.float32)
+    if h_agl.ndim != 2 or h_agl.size == 0 or not np.isfinite(h_agl).all():
+        raise InvalidDatasetError(f"Archivo GIS estático '{path}': 'elevation_agl' debe ser 2D y finito (shape={h_agl.shape}).")
     urban = d["urban_mask"].astype(np.float32)
     water = d["water_mask"].astype(np.float32)
     heat_w = d["heat_weight"].astype(np.float32)
@@ -239,7 +279,19 @@ def load_static_gis(path: str = STATIC_NPZ) -> tuple[np.ndarray, np.ndarray, flo
 
 
 def load_live_atmos(valley_asl: float, path: str = LIVE_NPZ) -> AtmosDataset:
-    d = np.load(path, allow_pickle=False)
+    d = _open_npz_checked(path, "atmosférico live")
+    missing = [k for k in REQUIRED_LIVE_KEYS if k not in d]
+    if missing:
+        raise InvalidDatasetError(f"Archivo atmosférico '{path}' incompleto; faltan claves: {missing}.")
+    z_agl_check = np.asarray(d["z_agl_m"], dtype=np.float64)
+    p_check = np.asarray(d["p_hpa"], dtype=np.float64)
+    t_check = np.asarray(d["t_c"], dtype=np.float64)
+    if z_agl_check.ndim != 1 or z_agl_check.size < 2 or not np.isfinite(z_agl_check).all():
+        raise InvalidDatasetError(f"Archivo atmosférico '{path}': 'z_agl_m' inválido (shape={z_agl_check.shape}).")
+    if not (p_check.shape == z_agl_check.shape == t_check.shape):
+        raise InvalidDatasetError(f"Archivo atmosférico '{path}': longitudes inconsistentes en perfil vertical.")
+    if not (np.isfinite(p_check).all() and np.isfinite(t_check).all()):
+        raise InvalidDatasetError(f"Archivo atmosférico '{path}': 'p_hpa' o 't_c' contienen valores NaN/Inf.")
     stamp = str(d["stamp"].item())[-5:]
     goes_file = str(d["goes_c13_file"].item())
 

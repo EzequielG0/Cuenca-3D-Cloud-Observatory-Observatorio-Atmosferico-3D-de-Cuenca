@@ -8,6 +8,7 @@ import moderngl
 import numpy as np
 
 from .config import SIM_MODE_LABELS, SIM_MODES
+from .errors import OpenGLRequirementError
 from .constants import (
     BUOY_CLAMP,
     CLOUD_VISIBLE,
@@ -70,22 +71,45 @@ from .shaders import (
     prep_glsl,
 )
 
+def validate_opengl_context(ctx: moderngl.Context, min_version: int = 430) -> None:
+    """Verifica que el contexto OpenGL cumpla el mínimo requerido (4.3 Core para compute shaders)."""
+    ver = int(getattr(ctx, "version_code", 0) or 0)
+    if ver < min_version:
+        info = getattr(ctx, "info", {}) or {}
+        renderer = info.get("GL_RENDERER", "desconocido")
+        gl_ver = info.get("GL_VERSION", f"{ver // 100}.{(ver % 100) // 10}")
+        raise OpenGLRequirementError(
+            f"Se requiere OpenGL {min_version // 100}.{(min_version % 100) // 10}+ Core para compute shaders, "
+            f"pero se detectó OpenGL {ver} ({gl_ver}) en '{renderer}'. "
+            "Actualiza el driver gráfico o ejecuta con un backend compatible con OpenGL 4.3+."
+        )
+
+
 def create_headless_context() -> moderngl.Context:
     """Crea un contexto OpenGL 4.3+ standalone sin ventana (EGL preferido en Linux)."""
     errors: list[str] = []
     for kwargs in ({"require": 430, "backend": "egl"}, {"require": 430}):
         try:
-            return moderngl.create_standalone_context(**kwargs)
+            ctx = moderngl.create_standalone_context(**kwargs)
+            validate_opengl_context(ctx, min_version=430)
+            return ctx
+        except OpenGLRequirementError:
+            raise
         except Exception as exc:
             errors.append(f"{kwargs}: {exc}")
-    raise RuntimeError("No se pudo crear un contexto OpenGL 4.3 headless: " + " | ".join(errors))
+    raise OpenGLRequirementError(
+        "No se pudo crear un contexto OpenGL 4.3+ headless (requerido para compute shaders): "
+        + " | ".join(errors)
+    )
 
 
 class GPUCloudObservatory(ObservatoryRenderMixin):
     def __init__(self, ctx: moderngl.Context, terrain_rgba: np.ndarray, biomes_rgba: np.ndarray,
                  valley_asl: float, max_h: float, atmos: AtmosDataset,
                  grid_dim: tuple[int, int, int] = (NX, NY, NZ)):
+        validate_opengl_context(ctx, min_version=430)
         self.ctx = ctx
+        self._released = False
         self.nx, self.ny, self.nz = int(grid_dim[0]), int(grid_dim[1]), int(grid_dim[2])
         self.cnx, self.cny, self.cnz = self.nx // 2, self.ny // 2, self.nz // 2
         self.dx, self.dy, self.dz = LX / self.nx, LY / self.ny, LZ / self.nz
@@ -897,3 +921,35 @@ class GPUCloudObservatory(ObservatoryRenderMixin):
             },
             "profiles": profiles,
         }
+
+    def release(self) -> None:
+        """Libera todos los recursos GPU (texturas 2D/3D, shaders, PBOs, FBOs y malla)."""
+        if self._released:
+            return
+        self._released = True
+        self._release_render_resources()
+
+        objs = [
+            self.t_terrain, self.t_biomes, self.t_goes, self.t_goes_reg,
+            self.t_pattern, self.t_noise, self.t_env, self.t_probe,
+            self.t_cover, self.t_mg_res, self.t_surf_precip, self.t_dummy_hud,
+            *self.vel, self.vel_star, *self.thermo, self.thermo_star,
+            *self.precip, self.vort, self.rhs, self.pres, self.c_rhs, self.c_err,
+            *self.cloud_snap,
+            self.cs_init, self.cs_adv_fwd, self.cs_adv_mc, self.cs_forces,
+            self.cs_vort, self.cs_vort_div, self.cs_rbgs, self.cs_mg_res,
+            self.cs_mg_pro, self.cs_mg_resid, self.cs_proj, self.cs_probe, self.cs_cover,
+            *self.async_pbo_cover, *self.async_pbo_probe,
+        ]
+        for obj in objs:
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> "GPUCloudObservatory":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()

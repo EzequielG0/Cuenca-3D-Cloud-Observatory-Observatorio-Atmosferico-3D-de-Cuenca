@@ -157,8 +157,19 @@ from cuenca_sim.data import (  # noqa: F401
     sun_direction,
     sun_transmittance,
 )
+from cuenca_sim.errors import (  # noqa: F401
+    CuencaSimError,
+    InvalidDatasetError,
+    NetworkDataError,
+    OpenGLRequirementError,
+)
 from cuenca_sim.hud import ObservatoryHUD  # noqa: F401
-from cuenca_sim.render import Camera, ObservatoryRenderMixin, set_uniforms  # noqa: F401
+from cuenca_sim.render import (  # noqa: F401
+    Camera,
+    ObservatoryRenderMixin,
+    reset_uniform_warning_cache,
+    set_uniforms,
+)
 from cuenca_sim.shaders import (  # noqa: F401
     CLOUD_FRAG,
     COMPOSITE_FRAG,
@@ -187,7 +198,11 @@ from cuenca_sim.shaders import (  # noqa: F401
     load_shader,
     prep_glsl,
 )
-from cuenca_sim.solver import GPUCloudObservatory, create_headless_context  # noqa: F401
+from cuenca_sim.solver import (  # noqa: F401
+    GPUCloudObservatory,
+    create_headless_context,
+    validate_opengl_context,
+)
 
 if __name__ == "__main__":
     main()
