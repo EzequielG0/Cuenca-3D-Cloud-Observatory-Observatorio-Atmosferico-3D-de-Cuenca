@@ -2041,10 +2041,15 @@ void main() {
     }
 
     vec4 hCol = clamp(texture(uHistCol, prevUV), cMin, cMax);
+    // Fase 7.5: Peso de mezcla adaptativo al desplazamiento en pantalla para reducir estelas/ghosting al mover cámara
+    float motion = clamp(length(prevUV - vUV) * 18.0, 0.0, 1.0);
+    float alphaDelta = clamp(abs(hCol.a - freshCol.a) * 2.5, 0.0, 1.0);
+    float wFresh = mix(0.80, 0.94, max(motion, alphaDelta));
+    float wReproj = mix(0.16, 0.65, max(motion, alphaDelta));
     if (isUpdated) {
-        oColor = mix(hCol, freshCol, 0.80); oDist = mix(hDist, freshDist, 0.80);
+        oColor = mix(hCol, freshCol, wFresh); oDist = mix(hDist, freshDist, wFresh);
     } else {
-        oColor = mix(hCol, texture(uQuarterCol, vUV), 0.16); oDist = mix(hDist, texture(uQuarterDist, vUV).r, 0.16);
+        oColor = mix(hCol, texture(uQuarterCol, vUV), wReproj); oDist = mix(hDist, texture(uQuarterDist, vUV).r, wReproj);
     }
 }
 """
@@ -2105,11 +2110,41 @@ class ObservatoryHUD:
         self.tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self.cbh_m: float | None = None
 
-    def _attenuated_backscatter(self, qc: np.ndarray, qi: np.ndarray, qr: np.ndarray) -> np.ndarray:
-        beta = qc * 1.35 + qi * 0.65 + qr * 0.70
-        sigma = qc * EXT_LIQ + qi * EXT_ICE + qr * EXT_RAIN
-        att = beta * np.exp(-2.0 * np.minimum(np.cumsum(sigma * DY), 8.0))
-        return np.clip(np.log1p(att * 18.0) / math.log(19.0), 0.0, 1.0).astype(np.float32)
+    # Fase 7.3: Ecuación lidar elástica de retrodispersión atenuada (Platt 1973; O'Connor et al. 2004):
+    #   beta_att(z) = beta(z) * exp(-2 * eta * integral_0^z sigma(z') dz')   [m^-1 sr^-1]
+    # con razones lidar S_k = sigma_k / beta_k [sr]:
+    #   S_c = 18.8 sr (nubes líquidas, rango 18-20 sr a 905-1064 nm),
+    #   S_i = 25.0 sr (cristales de hielo, rango 20-35 sr),
+    #   S_r = 12.0 sr (lluvia), eta = 0.70 (factor de dispersión múltiple en FOV de cielómetro).
+    LIDAR_S_LIQ_SR = 18.8
+    LIDAR_S_ICE_SR = 25.0
+    LIDAR_S_RAIN_SR = 12.0
+    LIDAR_ETA_MS = 0.70
+    LIDAR_LOG10_MIN = -6.0   # log10(m^-1 sr^-1) piso de detección
+    LIDAR_LOG10_MAX = -2.5   # log10(m^-1 sr^-1) techo de saturación
+
+    def _attenuated_backscatter_phys(self, qc: np.ndarray, qi: np.ndarray, qr: np.ndarray,
+                                     dy_m: float = DY) -> np.ndarray:
+        """Calcula beta_att(z) [m^-1 sr^-1] mediante la ecuación lidar elástica documentada."""
+        qc_p = np.maximum(np.asarray(qc, dtype=np.float64), 0.0)
+        qi_p = np.maximum(np.asarray(qi, dtype=np.float64), 0.0)
+        qr_p = np.maximum(np.asarray(qr, dtype=np.float64), 0.0)
+        sig_c = qc_p * EXT_LIQ_PHYS
+        sig_i = qi_p * EXT_ICE_PHYS
+        sig_r = qr_p * EXT_RAIN
+        sigma = sig_c + sig_i + sig_r
+        beta = (sig_c / self.LIDAR_S_LIQ_SR) + (sig_i / self.LIDAR_S_ICE_SR) + (sig_r / self.LIDAR_S_RAIN_SR)
+        tau_cum = np.cumsum(sigma * float(dy_m))
+        return (beta * np.exp(-2.0 * self.LIDAR_ETA_MS * np.minimum(tau_cum, 12.0))).astype(np.float64)
+
+    def _attenuated_backscatter(self, qc: np.ndarray, qi: np.ndarray, qr: np.ndarray,
+                                dy_m: float = DY) -> np.ndarray:
+        """Mapea log10(beta_att) en [-6.0, -2.5] m^-1 sr^-1 al rango normalizado [0, 1] del panel."""
+        att = self._attenuated_backscatter_phys(qc, qi, qr, dy_m=dy_m)
+        with np.errstate(divide="ignore"):
+            log_att = np.where(att > 10.0 ** self.LIDAR_LOG10_MIN, np.log10(np.maximum(att, 1e-12)), self.LIDAR_LOG10_MIN)
+        norm = (log_att - self.LIDAR_LOG10_MIN) / (self.LIDAR_LOG10_MAX - self.LIDAR_LOG10_MIN)
+        return np.clip(norm, 0.0, 1.0).astype(np.float32)
 
     @staticmethod
     def _cmap_lidar(v: float) -> tuple[int, int, int]:
@@ -2133,7 +2168,7 @@ class ObservatoryHUD:
         n_y = len(tc)
         dy_local = LY / float(n_y)
 
-        self.history.append(self._attenuated_backscatter(qc, qi, qr))
+        self.history.append(self._attenuated_backscatter(qc, qi, qr, dy_m=dy_local))
         cloudy = np.where((qc + qi) > 0.06)[0]
         self.cbh_m = float((cloudy[0] + 0.5) * dy_local) if len(cloudy) > 0 else None
 
@@ -2171,12 +2206,14 @@ class ObservatoryHUD:
                 pygame.draw.line(s, (100, 215, 255), (xx, y_frz), (min(xx + 4, lx + lw), y_frz), 1)
         pygame.draw.rect(s, (90, 125, 160), (lx, ly, lw, lh), 1)
         prov_short = "Asim" if sim_mode == "assimilation" else ("Man" if sim_mode == "artistic" else "Libre")
-        s.blit(self.font_s.render(
-            f"Cielóm.[Mod] | B/M {100*sim_cov[0]:.0f}/{100*sim_cov[1]:.0f}% ({prov_short})", True, (185, 205, 225)
-        ), (lx, ly + lh + 5))
+        ceil_cap = f"Cielóm. sintético (lidar) | t_sim +{sim_time_s/60.0:.1f}m ({prov_short})"
+        self.last_ceilometer_caption = ceil_cap
+        s.blit(self.font_s.render(ceil_cap[:39], True, (185, 205, 225)), (lx, ly + lh + 5))
+        s.blit(self.font_s.render("z(km)", True, (140, 165, 190)), (2, ly - 1))
         for km in (0, 2, 4, 6):
             yy = int(ly + lh - (km * 1000.0 / LY) * lh)
             s.blit(self.font_s.render(f"{km}k", True, (140, 165, 190)), (8, yy - 6))
+        s.blit(self.font_s.render(f"B/M:{100*sim_cov[0]:.0f}/{100*sim_cov[1]:.0f}%", True, (150, 185, 210)), (lx + 4, ly + 3))
 
         rx, ry, rw, rh_px = 266, 43, 208, 204
         pygame.draw.rect(s, (14, 20, 32, 255), (rx, ry, rw, rh_px))
@@ -2212,7 +2249,11 @@ class ObservatoryHUD:
         pygame.draw.lines(s, (245, 95, 85), False, [(tx_fn(float(tc[j])), ty_j(j)) for j in range(n_y)], 2)
         pygame.draw.lines(s, (85, 225, 130), False, [(tx_fn(float(td[j])), ty_j(j)) for j in range(n_y)], 2)
         pygame.draw.rect(s, (90, 125, 160), (rx, ry, rw, rh_px), 1)
-        s.blit(self.font_s.render("GPU(Mod) vs Perfil(OM): T/Td/q/w", True, (185, 205, 225)), (rx, ry + rh_px + 5))
+        for t_lbl in (-20, 0, 15):
+            s.blit(self.font_s.render(f"{t_lbl}°", True, (135, 165, 190)), (tx_fn(t_lbl) - 8, ry + rh_px - 13))
+        prof_cap = "GPU vs Entrada NWP (no valid.) T/Td°C"
+        self.last_profile_caption = prof_cap
+        s.blit(self.font_s.render(prof_cap[:38], True, (185, 205, 225)), (rx, ry + rh_px + 5))
 
         self.tex.write(pygame.image.tobytes(s, "RGBA", True))
 
@@ -2383,6 +2424,18 @@ class GPUCloudObservatory:
         self.mg_tol_rel = MG_TOL_REL
         self.mg_tol_abs = MG_TOL_ABS
         self.mg_adaptive = True
+        # Fase 7.6: cadencia de verificación MG (1=cada paso en tests; >1 reduce lecturas síncronas en tiempo real)
+        self.mg_check_every = 1
+        self.mg_cached_cycles = 1
+        self.async_readback = False
+        self.sync_readback_count = 0
+        self.async_pbo_cover = [ctx.buffer(reserve=16 * 16 * 4 * 4) for _ in range(2)]
+        self.async_pbo_cover_idx = 0
+        self.async_pbo_cover_primed = False
+        self.async_pbo_probe = [ctx.buffer(reserve=2 * self.ny * 4 * 4) for _ in range(2)]
+        self.async_pbo_probe_idx = 0
+        self.async_pbo_probe_primed = False
+        self.last_render_profile: dict[str, float] = {}
         self.last_mg_residuals: list[dict[str, float]] = []
         self.atmos = atmos
         self.set_atmos(atmos, reinit=True)
@@ -2566,6 +2619,7 @@ class GPUCloudObservatory:
         self.t_mg_res.bind_to_image(0, read=False, write=True)
         self.cs_mg_resid.run(1, 1, 1)
         self.ctx.memory_barrier()
+        self.sync_readback_count += 1
         arr = np.frombuffer(self.t_mg_res.read(), dtype=np.float32).reshape(16, 16, 4).astype(np.float64)
         l2_res = float(math.sqrt(max(float(arr[..., 0].sum()), 0.0)))
         l2_rhs = float(math.sqrt(max(float(arr[..., 1].sum()), 0.0)))
@@ -2607,7 +2661,19 @@ class GPUCloudObservatory:
         self.t_cover.bind_to_image(0, read=False, write=True)
         self.cs_cover.run(1, 1, 1)
         self.ctx.memory_barrier()
-        arr = np.frombuffer(self.t_cover.read(), dtype=np.float32).reshape(16, 16, 4)
+        if self.async_readback:
+            # Fase 7.6: doble búfer PBO (copia asíncrona en idx actual, lectura del ciclo previo)
+            cur = self.async_pbo_cover_idx
+            prev = 1 - cur
+            self.t_cover.read_into(self.async_pbo_cover[cur])
+            self.async_pbo_cover_idx = prev
+            if not self.async_pbo_cover_primed:
+                self.async_pbo_cover_primed = True
+                return
+            arr = np.frombuffer(self.async_pbo_cover[prev].read(), dtype=np.float32).reshape(16, 16, 4)
+        else:
+            self.sync_readback_count += 1
+            arr = np.frombuffer(self.t_cover.read(), dtype=np.float32).reshape(16, 16, 4)
         low_now, mid_now = float(arr[..., 0].mean()), float(arr[..., 1].mean())
         self.sim_cover = (low_now, mid_now)
         if self.cover_feedback_enabled and self.nudge_enabled and self.forcing_enabled:
@@ -2696,20 +2762,26 @@ class GPUCloudObservatory:
         coarse_d, coarse_c = (self.cnx, self.cny, self.cnz), (self.dx * 2.0, self.dy * 2.0, self.dz * 2.0)
         max_cycles = max(int(self.mg_max_cycles), 1)
         mg_hist: list[dict[str, float]] = []
-        if self.mg_adaptive:
+        check_every = max(int(self.mg_check_every), 1)
+        do_mg_check = self.mg_adaptive and (self.step_count % check_every == 0)
+        if do_mg_check:
             r0 = self.measure_mg_residual()
             r0["cycle"] = 0
             mg_hist.append(r0)
+            cycles_done = 0
             if r0["l2"] > self.mg_tol_abs and r0["rel"] > self.mg_tol_rel:
                 for cyc in range(1, max_cycles + 1):
                     self._run_mg_vcycle(fine_d, fine_c, coarse_d, coarse_c)
+                    cycles_done = cyc
                     rc = self.measure_mg_residual()
                     rc["cycle"] = cyc
                     mg_hist.append(rc)
                     if rc["l2"] <= self.mg_tol_abs or rc["rel"] <= self.mg_tol_rel:
                         break
+            self.mg_cached_cycles = max(cycles_done, 1)
         else:
-            for _ in range(max_cycles):
+            n_cyc = self.mg_cached_cycles if self.mg_adaptive else max_cycles
+            for _ in range(n_cyc):
                 self._run_mg_vcycle(fine_d, fine_c, coarse_d, coarse_c)
         self.last_mg_residuals = mg_hist
         self._project_and_pack()
@@ -2742,6 +2814,16 @@ class GPUCloudObservatory:
         self.t_probe.bind_to_image(0, read=False, write=True)
         self.cs_probe.run(1, 1, 1)
         self.ctx.memory_barrier()
+        if self.async_readback:
+            cur = self.async_pbo_probe_idx
+            prev = 1 - cur
+            self.t_probe.read_into(self.async_pbo_probe[cur])
+            self.async_pbo_probe_idx = prev
+            if self.async_pbo_probe_primed:
+                return np.frombuffer(self.async_pbo_probe[prev].read(), dtype=np.float32).reshape(2, self.ny, 4)
+            self.async_pbo_probe_primed = True
+            return np.frombuffer(self.async_pbo_probe[cur].read(), dtype=np.float32).reshape(2, self.ny, 4)
+        self.sync_readback_count += 1
         return np.frombuffer(self.t_probe.read(), dtype=np.float32).reshape(2, self.ny, 4)
 
     def _terrain_at_grid_xz(self) -> np.ndarray:
@@ -3086,16 +3168,29 @@ class GPUCloudObservatory:
 
     def render(self, size: tuple[int, int], scale: float, temporal: bool, uniforms: dict,
                view_proj: np.ndarray, prev_vp: np.ndarray, sun_y: float, alt_asl: float,
-               hud_tex, show_hud: bool, target_fbo=None) -> None:
+               hud_tex, show_hud: bool, target_fbo=None, profile_passes: bool = False) -> None:
         self.ensure_fbos(size, scale, temporal)
+        prof: dict[str, float] = {}
+
+        def _t_mark():
+            if profile_passes:
+                self.ctx.finish()
+                return time.perf_counter()
+            return 0.0
+
+        t_tot0 = _t_mark()
 
         lkey = (round(sun_y, 3), round(alt_asl / 120.0))
+        t0 = t_tot0
         if lkey != self.lut_key:
             self.lut_key = lkey
             self.f_lut.use()
             self.ctx.viewport = (0, 0, 192, 108)
             set_uniforms(self.p_lut, {"uSunY": float(sun_y), "uAltitude": float(alt_asl)})
             self.v_lut.render(vertices=3)
+        t1 = _t_mark()
+        if profile_passes:
+            prof["lut_ms"] = (t1 - t0) * 1000.0
 
         self.cloud_snap[1 - self.ci].use(0)
         self.cloud_snap[self.ci].use(1)
@@ -3114,6 +3209,9 @@ class GPUCloudObservatory:
             "uUseGoes": 1 if self.use_goes else 0,
         })
         self.v_sky.render(vertices=3)
+        t2 = _t_mark()
+        if profile_passes:
+            prof["sky_ms"] = (t2 - t1) * 1000.0
 
         self.ctx.enable(moderngl.DEPTH_TEST)
         self.ctx.depth_func = "<"
@@ -3121,6 +3219,9 @@ class GPUCloudObservatory:
         set_uniforms(self.p_terr, {**common, **uniforms, "uBiomes": 6, "uViewProj": view_proj.T})
         self.vao_terr.render(moderngl.TRIANGLES)
         self.ctx.disable(moderngl.DEPTH_TEST)
+        t3 = _t_mark()
+        if profile_passes:
+            prof["terrain_ms"] = (t3 - t2) * 1000.0
 
         bayer = ((0, 0), (1, 1), (1, 0), (0, 1))[self.frame_idx & 3]
         self.f_cloud.use()
@@ -3132,6 +3233,9 @@ class GPUCloudObservatory:
             "uFullSize": (float(size[0]), float(size[1])),
         })
         self.v_cloud.render(vertices=3)
+        t4 = _t_mark()
+        if profile_passes:
+            prof["clouds_ms"] = (t4 - t3) * 1000.0
 
         if temporal:
             hn = 1 - self.hi
@@ -3152,6 +3256,9 @@ class GPUCloudObservatory:
             cloud_col_tex, cloud_dist_tex = self.t_hist_col[self.hi], self.t_hist_dist[self.hi]
         else:
             cloud_col_tex, cloud_dist_tex = self.t_cloud_raw, self.t_dist_raw
+        t5 = _t_mark()
+        if profile_passes:
+            prof["temporal_ms"] = (t5 - t4) * 1000.0
 
         (target_fbo if target_fbo is not None else self.ctx.screen).use()
         self.ctx.viewport = (0, 0, size[0], size[1])
@@ -3163,6 +3270,11 @@ class GPUCloudObservatory:
             "uTemporal": 1 if temporal else 0, "uFullSize": (float(size[0]), float(size[1])),
         })
         self.v_comp.render(vertices=3)
+        t6 = _t_mark()
+        if profile_passes:
+            prof["composite_ms"] = (t6 - t5) * 1000.0
+            prof["total_ms"] = (t6 - t_tot0) * 1000.0
+            self.last_render_profile = prof
         self.frame_idx += 1
 
 
@@ -3268,6 +3380,7 @@ def run_headless(
 
         # Render offscreen determinista con cámara y fecha/hora fijas
         render_times_ms: list[float] = []
+        pass_profiles: list[dict[str, float]] = []
         n_frames = max(int(render_frames), 1 if capture_out else 0)
         camera = Camera()
         if cam_pos is not None:
@@ -3310,10 +3423,13 @@ def run_headless(
                     t_r0 = time.perf_counter()
                     engine.render(
                         (w, h), scale, temporal, uniforms, vp, prev_vp,
-                        sun_y, valley_asl + camera.pos[1], None, False, target_fbo=out_fbo
+                        sun_y, valley_asl + camera.pos[1], None, False,
+                        target_fbo=out_fbo, profile_passes=True,
                     )
                     ctx.finish()
                     render_times_ms.append((time.perf_counter() - t_r0) * 1000.0)
+                    if engine.last_render_profile:
+                        pass_profiles.append(dict(engine.last_render_profile))
                     prev_vp = vp
 
                 if capture_out:
@@ -3333,7 +3449,13 @@ def run_headless(
         st_arr = np.array(step_times_ms, dtype=np.float64) if step_times_ms else np.zeros(1)
         rt_arr = np.array(render_times_ms, dtype=np.float64) if render_times_ms else np.array([], dtype=np.float64)
         render_ms_mean = float(rt_arr.mean()) if rt_arr.size else None
+        render_ms_p99 = float(np.percentile(rt_arr, 99)) if rt_arr.size else None
         render_fps = float(1000.0 / render_ms_mean) if (render_ms_mean and render_ms_mean > 0.0) else None
+        render_fps_p1 = float(1000.0 / render_ms_p99) if (render_ms_p99 and render_ms_p99 > 0.0) else None
+        render_passes_mean = {}
+        if pass_profiles:
+            for k_p in pass_profiles[0].keys():
+                render_passes_mean[k_p] = float(np.mean([p[k_p] for p in pass_profiles]))
 
         result = {
             "meta": {
@@ -3369,7 +3491,11 @@ def run_headless(
                 "step_ms_max": float(st_arr.max()) if step_times_ms else 0.0,
                 "total_phys_ms": float(total_phys_ms),
                 "render_ms_mean": render_ms_mean,
+                "render_ms_p99": render_ms_p99,
                 "render_fps": render_fps,
+                "render_fps_p1": render_fps_p1,
+                "render_passes_ms": render_passes_mean,
+                "render_mode": render_mode,
             },
             "diagnostics": diag,
         }
@@ -3483,6 +3609,8 @@ def main() -> None:
     print(f"[GPU] {ctx.info.get('GL_RENDERER', 'OpenGL')} | OpenGL {ctx.info.get('GL_VERSION', '')}")
 
     engine = GPUCloudObservatory(ctx, terrain_rgba, biomes_rgba, valley_asl, max_h, live_atmos)
+    engine.async_readback = True
+    engine.mg_check_every = 8
     engine.sim_time_scale = float(np.clip(args.time_scale, 1.0, 240.0))
     if args.mode != "assimilation":
         engine.set_mode(args.mode, reinit=True)
