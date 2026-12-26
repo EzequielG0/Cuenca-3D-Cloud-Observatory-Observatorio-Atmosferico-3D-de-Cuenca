@@ -89,7 +89,12 @@ DIFF_VEL, DIFF_TH = 0.08, 0.06
 THETA_P_CLAMP, BUOY_CLAMP = 25.0, 0.50
 UV_CLAMP, W_CLAMP = 40.0, 15.0
 NUDGE_AMP = 0.14
-Q_AUTO, K_AUTO = 0.48e-3, 1.3e-3
+Q_AUTO, K_AUTO = 0.48e-3, 1.3e-3  # [kg/kg], [s^-1] umbral y tasa de autoconversión tipo Kessler
+K_FREEZE = 0.004                  # [s^-1] tasa de congelación heterogénea (-4 a -34 °C)
+K_DEP = 0.092                     # [s^-1] tasa de deposición/sublimación de hielo (-ln(1-0.45)/6.5 s -> invariante en dt)
+K_MELT = 0.025                    # [K^-1 s^-1] tasa de fusión de hielo sobre 0.5 °C
+K_ACC_C, K_ACC_I = 1.8, 1.4       # [(kg/kg)^-1 s^-1] tasas de acreción líquido y hielo por lluvia
+K_EVAP_R = 0.00058                # [(kg/kg)^0.5 s^-1] coeficiente de evaporación de lluvia tipo Kessler
 RAIN_FALL_MS, ICE_FALL_MS = 5.0, 0.55
 SURF_HEAT = 1.05e-3
 CLOUD_VISIBLE = 0.08e-3
@@ -452,6 +457,8 @@ GLSL_DEFINES = {
     "UV_CLAMP": f"{UV_CLAMP:.2f}", "W_CLAMP": f"{W_CLAMP:.2f}",
     "TAU_THETA": f"{TAU_THETA:.2f}", "TAU_W": f"{TAU_W:.2f}", "NUDGE_AMP": f"{NUDGE_AMP:.4f}",
     "Q_AUTO": f"{Q_AUTO:.7f}", "K_AUTO": f"{K_AUTO:.6f}",
+    "K_FREEZE": f"{K_FREEZE:.6f}", "K_DEP": f"{K_DEP:.6f}", "K_MELT": f"{K_MELT:.6f}",
+    "K_ACC_C": f"{K_ACC_C:.4f}", "K_ACC_I": f"{K_ACC_I:.4f}", "K_EVAP_R": f"{K_EVAP_R:.7f}",
     "RAIN_FALL": f"{RAIN_FALL_MS:.3f}", "ICE_FALL": f"{ICE_FALL_MS:.3f}", "SURF_HEAT": f"{SURF_HEAT:.6f}",
     "CLOUD_VIS": f"{CLOUD_VISIBLE:.7f}",
     "EXT_LIQ": f"{EXT_LIQ:.6f}", "EXT_ICE": f"{EXT_ICE:.6f}", "EXT_RAIN": f"{EXT_RAIN:.6f}",
@@ -581,6 +588,7 @@ void main() {
 CS_ADVECT_FWD = CS_COMMON + """
 uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
 uniform sampler2D uTerrainTex;
+uniform float uDt;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelStar;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoStar;
 layout(r32f,    binding = 2) writeonly uniform image3D uPrecipOut;
@@ -597,14 +605,14 @@ void main() {
     }
     vec3 pos = (vec3(gid) + 0.5) * CELL;
     vec3 v0 = texelFetch(uVelIn, gid, 0).xyz;
-    vec3 vMid = textureLod(uVelIn, worldPosToUVW(pos - 0.5 * DT_SIM * v0), 0.0).xyz;
-    vec3 uvwPrev = worldPosToUVW(pos - DT_SIM * vMid);
+    vec3 vMid = textureLod(uVelIn, worldPosToUVW(pos - 0.5 * uDt * v0), 0.0).xyz;
+    vec3 uvwPrev = worldPosToUVW(pos - uDt * vMid);
     vec3 velS = textureLod(uVelIn, uvwPrev, 0.0).xyz;
     vec4 thS = textureLod(uThermoIn, uvwPrev, 0.0);
 
-    vec3 icePrev = pos - DT_SIM * (vMid - vec3(0.0, ICE_FALL, 0.0));
+    vec3 icePrev = pos - uDt * (vMid - vec3(0.0, ICE_FALL, 0.0));
     float qiS = (icePrev.y >= DOMAIN.y) ? 0.0 : textureLod(uThermoIn, worldPosToUVW(icePrev), 0.0).w;
-    vec3 rainPrev = pos - DT_SIM * (vMid - vec3(0.0, RAIN_FALL, 0.0));
+    vec3 rainPrev = pos - uDt * (vMid - vec3(0.0, RAIN_FALL, 0.0));
     float qrOut = (rainPrev.y >= DOMAIN.y) ? 0.0 : textureLod(uPrecipIn, worldPosToUVW(rainPrev), 0.0).r;
 
     imageStore(uVelStar, gid, vec4(velS, 0.0));
@@ -616,6 +624,7 @@ void main() {
 CS_ADVECT_MACCORMACK = CS_COMMON + """
 uniform sampler3D uVelOrig, uVelStar, uThermoOrig, uThermoStar;
 uniform sampler2D uTerrainTex;
+uniform float uDt;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
 
@@ -630,9 +639,9 @@ void main() {
     }
     vec3 pos = (vec3(gid) + 0.5) * CELL;
     vec3 v0 = texelFetch(uVelOrig, gid, 0).xyz;
-    vec3 vMid = textureLod(uVelOrig, worldPosToUVW(pos - 0.5 * DT_SIM * v0), 0.0).xyz;
-    vec3 prevPos = pos - DT_SIM * vMid;
-    vec3 uvwFwd = worldPosToUVW(pos + DT_SIM * v0);
+    vec3 vMid = textureLod(uVelOrig, worldPosToUVW(pos - 0.5 * uDt * v0), 0.0).xyz;
+    vec3 prevPos = pos - uDt * vMid;
+    vec3 uvwFwd = worldPosToUVW(pos + uDt * v0);
 
     vec3 velStar = texelFetch(uVelStar, gid, 0).xyz;
     vec3 velMC = velStar + 0.5 * (v0 - textureLod(uVelStar, uvwFwd, 0.0).xyz);
@@ -663,13 +672,134 @@ void main() {
 }
 """
 
-CS_THERMO_FORCES = CS_COMMON + """
+CS_MICROPHYSICS = """
+// =============================================================================
+// Microfísica bulk documentada (Fase 3.1): todas las razones de mezcla en [kg/kg],
+// temperatura potencial th_p, th0 en [K], presión pHpa en [hPa], paso dt en [s].
+// =============================================================================
+
+// 1. Condensación / evaporación de agua nubosa por ajuste de saturación (Clausius-Clapeyron).
+//    Conserva qv + qc y la entalpía húmeda cp * Exner * th_p + LV * qv.
+void microCondensation(inout float th_p, inout float qv, inout float qc,
+                       float th0, float exner, float pHpa) {
+    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float qsw = qsatWater(tempK, pHpa);
+    float denom = 1.0 + (LV * LV * qsw) / (CP * RV * tempK * tempK);
+    float dqw = clamp((qv - qsw) / denom, -qc, qv);
+    qv = max(qv - dqw, 0.0);
+    qc = max(qc + dqw, 0.0);
+    th_p += (LV / (CP * exner)) * dqw;
+}
+
+// 2. Congelación homogénea (T < -38 °C) y heterogénea (-38 <= T < -2 °C).
+//    Tasa heterogénea: d(qc)/dt = -K_FREEZE * sstep(-4, -34, Tc) * qc [kg/kg/s].
+//    Conserva qc + qi y cp * Exner * th_p - LF * qi.
+void microFreezing(inout float th_p, inout float qc, inout float qi,
+                   float th0, float exner, float dt) {
+    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float tc = tempK - 273.15;
+    if (tc < -38.0 && qc > 0.0) {
+        float dF = qc;
+        qc = 0.0;
+        qi += dF;
+        th_p += (LF / (CP * exner)) * dF;
+    } else if (tc < -2.0 && qc > 1e-6) {
+        float rate = K_FREEZE * sstep(-4.0, -34.0, tc);
+        float dF = qc * (1.0 - exp(-rate * dt));
+        qc = max(qc - dF, 0.0);
+        qi += dF;
+        th_p += (LF / (CP * exner)) * dF;
+    }
+}
+
+// 3. Deposición / sublimación de vapor sobre hielo (Bergeron-Findeisen, T < -2 °C).
+//    Integración exponencial en dt con tasa K_DEP [s^-1] modulada por activación térmica.
+//    Conserva qv + qi y cp * Exner * th_p + LV * qv - LF * qi.
+void microDeposition(inout float th_p, inout float qv, inout float qi,
+                     float th0, float exner, float pHpa, float dt) {
+    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float tc = tempK - 273.15;
+    if (tc >= -2.0) return;
+    float qsi = qsatIce(tempK, pHpa);
+    if (qi > 1e-6 || qv > qsi * 1.04) {
+        float act = clamp(0.18 + 0.82 * sstep(-6.0, -25.0, tc), 0.0, 1.0);
+        float depFrac = 1.0 - exp(-K_DEP * act * dt);
+        float denom = 1.0 + (LS * LS * qsi) / (CP * RV * tempK * tempK);
+        float dqi = clamp(((qv - qsi) / denom) * depFrac, -qi, qv);
+        qv = max(qv - dqi, 0.0);
+        qi = max(qi + dqi, 0.0);
+        th_p += (LS / (CP * exner)) * dqi;
+    }
+}
+
+// 4. Fusión de hielo nuboso por encima de 0.5 °C (65% a qc, 35% a qr).
+//    Tasa: d(qi)/dt = -K_MELT * (Tc - 0.5) * qi [kg/kg/s].
+//    Conserva qc + qi + qr y cp * Exner * th_p - LF * qi.
+void microMelting(inout float th_p, inout float qc, inout float qi, inout float qr,
+                  float th0, float exner, float dt) {
+    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float tc = tempK - 273.15;
+    if (tc > 0.5 && qi > 0.0) {
+        float melt = qi * (1.0 - exp(-K_MELT * (tc - 0.5) * dt));
+        qi = max(qi - melt, 0.0);
+        qc += 0.65 * melt;
+        qr += 0.35 * melt;
+        th_p -= (LF / (CP * exner)) * melt;
+    }
+}
+
+// 5. Autoconversión tipo Kessler (condensado qc + 0.75*qi sobre umbral Q_AUTO -> qr).
+//    Conserva masa total qc + qi + qr.
+void microAutoconversion(inout float qc, inout float qi, inout float qr,
+                         float precipBoost, float dt) {
+    float qAutoEff = Q_AUTO * mix(1.0, 0.52, clamp(precipBoost, 0.0, 1.0));
+    float qTot = qc + 0.75 * qi;
+    float autoC = max(qTot - qAutoEff, 0.0) * (1.0 - exp(-K_AUTO * (1.0 + 1.9 * precipBoost) * dt));
+    float fLiq = (qTot > 1e-7) ? (qc / qTot) : 1.0;
+    float dAC = min(qc, autoC * fLiq);
+    float dAI = min(qi, autoC * (1.0 - fLiq));
+    qc = max(qc - dAC, 0.0);
+    qi = max(qi - dAI, 0.0);
+    qr += dAC + dAI;
+}
+
+// 6. Acreción de agua nubosa y hielo por precipitación descendente (integración exponencial en dt).
+//    Conserva masa total qc + qi + qr.
+void microAccretion(inout float qc, inout float qi, inout float qr, float dt) {
+    if (qr <= 0.0) return;
+    float accC = qc * (1.0 - exp(-K_ACC_C * qr * dt));
+    float accI = qi * (1.0 - exp(-K_ACC_I * qr * dt));
+    qc = max(qc - accC, 0.0);
+    qi = max(qi - accI, 0.0);
+    qr += accC + accI;
+}
+
+// 7. Evaporación de lluvia en aire subsaturado (tasa Kessler limitada por saturación de bulbo húmedo).
+//    Conserva qv + qr y cp * Exner * th_p + LV * qv.
+void microRainEvaporation(inout float th_p, inout float qv, inout float qr,
+                          float th0, float exner, float pHpa, float dt) {
+    if (qr <= 1e-6) return;
+    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
+    float qsw = qsatWater(tempK, pHpa);
+    if (qv < qsw) {
+        float denom = 1.0 + (LV * LV * qsw) / (CP * RV * tempK * tempK);
+        float maxEvap = (qsw - qv) / denom;
+        float rateEvap = K_EVAP_R * sqrt(qr) * (1.0 - qv / max(qsw, 1e-6)) * dt;
+        float evap = min(qr, min(maxEvap, max(rateEvap, 0.0)));
+        qr = max(qr - evap, 0.0);
+        qv += evap;
+        th_p -= (LV / (CP * exner)) * evap;
+    }
+}
+"""
+
+CS_THERMO_FORCES = CS_COMMON + CS_MICROPHYSICS + """
 uniform sampler3D uVelIn, uThermoIn, uPrecipIn;
 uniform sampler2D uEnvTex, uTerrainTex, uPatternTex, uGoesTex;
 uniform vec4 uLowLayer, uMidLayer;
 uniform vec2 uShiftLow, uShiftMid, uBias;
 uniform float uPhase, uSunUp, uPrecipBoost, uLift, uCapeNorm;
-uniform float uThetaRelaxRate, uWDampRate, uDiffVel, uDiffTh;
+uniform float uThetaRelaxRate, uWDampRate, uDiffVel, uDiffTh, uDt;
 uniform int uUseGoes, uForcingEnable, uSpongeEnable, uMicroEnable;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(rgba32f, binding = 1) writeonly uniform image3D uThermoOut;
@@ -721,47 +851,17 @@ void main() {
     float yc = (float(gid.y) + 0.5) * CELL.y;
 
     // Fase 2.2: advección vertical de la estratificación base D(theta')/Dt = -w * d(theta0)/dz + ...
-    th_p -= vel.y * dth0_dz * DT_SIM;
+    th_p -= vel.y * dth0_dz * uDt;
 
     if (uMicroEnable == 1) {
-    float tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
-    float qsw = qsatWater(tempK, pHpa);
-    float dqw = max((qv - qsw) / (1.0 + (LV * LV * qsw) / (CP * RV * tempK * tempK)), -qc);
-    qv = max(qv - dqw, 0.0); qc = max(qc + dqw, 0.0); th_p += (LV / (CP * exner)) * dqw;
-
-    tempK = clamp((th0 + th_p) * exner, 190.0, 330.0);
-    float tc = tempK - 273.15;
-    if (tc < -2.0) {
-        if (tc < -38.0 && qc > 0.0) {
-            qi += qc; th_p += (LF / (CP * exner)) * qc; qc = 0.0;
-        } else if (qc > 1e-6) {
-            float dF = qc * (1.0 - exp(-0.004 * sstep(-4.0, -34.0, tc) * DT_SIM));
-            qc -= dF; qi += dF; th_p += (LF / (CP * exner)) * dF;
-        }
-        float qsi = qsatIce(tempK, pHpa);
-        if (qi > 1e-6 || qv > qsi * 1.04) {
-            float act = clamp(0.18 + 0.82 * sstep(-6.0, -25.0, tc), 0.0, 1.0);
-            float dqi = max((qv - qsi) / (1.0 + (LS * LS * qsi) / (CP * RV * tempK * tempK)) * act * 0.45, -qi);
-            qv = max(qv - dqi, 0.0); qi = max(qi + dqi, 0.0); th_p += (LS / (CP * exner)) * dqi;
-        }
-    } else if (tc > 0.5 && qi > 0.0) {
-        float melt = qi * (1.0 - exp(-0.025 * (tc - 0.5) * DT_SIM));
-        qi -= melt; qc += 0.65 * melt; qr += 0.35 * melt; th_p -= (LF / (CP * exner)) * melt;
+        microCondensation(th_p, qv, qc, th0, exner, pHpa);
+        microFreezing(th_p, qc, qi, th0, exner, uDt);
+        microDeposition(th_p, qv, qi, th0, exner, pHpa, uDt);
+        microMelting(th_p, qc, qi, qr, th0, exner, uDt);
+        microAutoconversion(qc, qi, qr, uPrecipBoost, uDt);
+        microAccretion(qc, qi, qr, uDt);
+        microRainEvaporation(th_p, qv, qr, th0, exner, pHpa, uDt);
     }
-
-    float qAutoEff = Q_AUTO * mix(1.0, 0.52, clamp(uPrecipBoost, 0.0, 1.0));
-    float qTot = qc + 0.75 * qi;
-    float autoC = max(qTot - qAutoEff, 0.0) * (1.0 - exp(-K_AUTO * (1.0 + 1.9 * uPrecipBoost) * DT_SIM));
-    float fLiq = (qTot > 1e-7) ? (qc / qTot) : 1.0;
-    float dAC = min(qc, autoC * fLiq), dAI = min(qi, autoC * (1.0 - fLiq));
-    qc -= dAC; qi -= dAI;
-    float accC = min(qc, 1.8 * qc * qr * DT_SIM), accI = min(qi, 1.4 * qi * qr * DT_SIM);
-    qc -= accC; qi -= accI; qr += dAC + dAI + accC + accI;
-    if (qr > 1e-6 && qv < qsw) {
-        float evap = min(qr, min((qsw - qv) * 0.45, 0.00058 * sqrt(qr) * (1.0 - qv / max(qsw, 1e-6)) * DT_SIM));
-        qr -= evap; qv += evap; th_p -= (LV / (CP * exner)) * evap;
-    }
-    } // end uMicroEnable
 
     float edgeD = float(min(min(gid.x, GRID.x - 1 - gid.x), min(gid.z, GRID.z - 1 - gid.z)));
     float latSp = (uSpongeEnable == 1) ? (1.0 - sstep(0.0, 4.5, edgeD)) : 0.0;
@@ -776,7 +876,7 @@ void main() {
             float heatW = textureLod(uTerrainTex, gisUV, 0.0).a;
             float hp = 0.75 + 0.50 * clamp(textureLod(uPatternTex, uv * 2.0, 0.0).g, -1.0, 1.0);
             float solarTerm = max(uSunUp, 0.0) * heatW - 0.03 * (1.0 - clamp(uSunUp * 4.0, 0.0, 1.0));
-            th_p += DT_SIM * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
+            th_p += uDt * SURF_HEAT * (solarTerm + max(heatW - 1.0, 0.0) * 0.08) * hp;
         }
 
         float c = cos(uPhase), s = sin(uPhase), rh_tgt = rh_env;
@@ -817,7 +917,7 @@ void main() {
 
         float qswLoc = qsatWater(clamp((th0 + th_p) * exner, 190.0, 330.0), pHpa);
         float qt_tgt = min(rh_tgt, 1.0) * qswLoc + max(rh_tgt - 1.0, 0.0) * qvs0;
-        float qRate = mix(DT_SIM / TAU_Q, 0.38, latSp);
+        float qRate = mix(uDt / TAU_Q, 0.38, latSp);
         float dQt = (qt_tgt - (qv + qc + qi)) * qRate;
         if (dQt >= 0.0) {
             qv += dQt;
@@ -827,26 +927,26 @@ void main() {
             if (rh_tgt < 0.93 && qCond > 1e-6) {
                 float cut = min(qCond, dry * 0.42);
                 float fC = qc / qCond;
-                qc -= cut * fC;
-                qi -= cut * (1.0 - fC);
+                qc = max(qc - cut * fC, 0.0);
+                qi = max(qi - cut * (1.0 - fC), 0.0);
                 dry -= cut;
             }
             qv = max(qv - dry, 0.0);
         }
 
-        float wRel = mix(windW * (DT_SIM / TAU_WIND), 0.45, latSp);
+        float wRel = mix(windW * (uDt / TAU_WIND), 0.45, latSp);
         vel.x += (U_tgt - vel.x) * wRel;
         vel.z += (W_tgt - vel.z) * wRel;
     }
 
     // Fase 2.4: relajación térmica interior separada de la capa esponja
-    float thRelax = max(1.0 - DT_SIM * uThetaRelaxRate, 0.0);
+    float thRelax = max(1.0 - uDt * uThetaRelaxRate, 0.0);
     th_p = clamp(th_p * thRelax * (1.0 - topSp) * (1.0 - 0.35 * latSp), -THETA_P_CLAMP, THETA_P_CLAMP);
 
     // Fase 2.3: flotabilidad respecto al estado base explícito (theta0, qv0_base)
     float buoy = G_ACCEL * (th_p / max(th0, 200.0) + 0.608 * (qv - qv0_base) - qc - qi - qr);
-    float wDamp = 1.0 + DT_SIM * uWDampRate;
-    vel.y = (vel.y + clamp(buoy, -BUOY_CLAMP, BUOY_CLAMP) * DT_SIM) * (1.0 - topSp) * (1.0 - 0.45 * latSp) / wDamp;
+    float wDamp = 1.0 + uDt * uWDampRate;
+    vel.y = (vel.y + clamp(buoy, -BUOY_CLAMP, BUOY_CLAMP) * uDt) * (1.0 - topSp) * (1.0 - 0.45 * latSp) / wDamp;
 
     if (uForcingEnable == 1 && nearG) {
         ivec2 xl = ivec2(max(gid.x - 1, 0), gid.z), xr = ivec2(min(gid.x + 1, GRID.x - 1), gid.z);
@@ -858,8 +958,8 @@ void main() {
     if (gid.y == GRID.y - 1) vel.y = 0.0;
 
     imageStore(uVelOut, gid, vec4(clamp(vel.x, -UV_CLAMP, UV_CLAMP), clamp(vel.y, -W_CLAMP, W_CLAMP), clamp(vel.z, -UV_CLAMP, UV_CLAMP), 0.0));
-    imageStore(uThermoOut, gid, vec4(th_p, qv, qc, qi));
-    imageStore(uPrecipOut, gid, vec4(qr, 0.0, 0.0, 0.0));
+    imageStore(uThermoOut, gid, vec4(th_p, max(qv, 0.0), max(qc, 0.0), max(qi, 0.0)));
+    imageStore(uPrecipOut, gid, vec4(max(qr, 0.0), 0.0, 0.0, 0.0));
 }
 """
 
@@ -883,7 +983,7 @@ void main() {
 CS_VORT_DIV = CS_COMMON + """
 uniform sampler3D uVelIn, uVortIn;
 uniform sampler2D uTerrainTex;
-uniform float uVortEps;
+uniform float uVortEps, uDt;
 layout(rgba32f, binding = 0) writeonly uniform image3D uVelOut;
 layout(r32f,    binding = 1) writeonly uniform image3D uRhsOut;
 float fwm(ivec3 c) { return texelFetch(uVortIn, clamp(c, ivec3(0), GRID - 1), 0).w; }
@@ -902,7 +1002,7 @@ void main() {
     vec3 gr = vec3((fwm(g+ivec3(1,0,0))-fwm(g-ivec3(1,0,0)))/(2.0*CELL.x),
                    (fwm(g+ivec3(0,1,0))-fwm(g-ivec3(0,1,0)))/(2.0*CELL.y),
                    (fwm(g+ivec3(0,0,1))-fwm(g-ivec3(0,0,1)))/(2.0*CELL.z));
-    if (uVortEps > 0.0) vel += (DT_SIM * uVortEps * pow(CELL.x * CELL.y * CELL.z, 1.0 / 3.0)) * cross(gr / (length(gr) + 1e-10), w);
+    if (uVortEps > 0.0) vel += (uDt * uVortEps * pow(CELL.x * CELL.y * CELL.z, 1.0 / 3.0)) * cross(gr / (length(gr) + 1e-10), w);
     if (g.y == GRID.y - 1) vel.y = 0.0;
     float div = (fvo(g+ivec3(1,0,0)).x - fvo(g-ivec3(1,0,0)).x)/(2.0*CELL.x)
               + (fvo(g+ivec3(0,1,0)).y - fvo(g-ivec3(0,1,0)).y)/(2.0*CELL.y)
@@ -1936,6 +2036,7 @@ class GPUCloudObservatory:
         self.diff_vel = DIFF_VEL
         self.diff_th = DIFF_TH
         self.vort_eps = VORT_EPS
+        self.dt_sim = DT_SIM
         self.atmos = atmos
         self.set_atmos(atmos, reinit=True)
 
@@ -2064,12 +2165,13 @@ class GPUCloudObservatory:
         self.bias[0] = float(np.clip(self.bias[0] + 0.028 * (self.atmos.low - low_now), -0.08, 0.24))
         self.bias[1] = float(np.clip(self.bias[1] + 0.028 * (self.atmos.mid - mid_now), -0.08, 0.24))
 
-    def step_physics(self, sun_up: float) -> float:
+    def step_physics(self, sun_up: float, dt: float | None = None) -> float:
         t0 = time.perf_counter()
+        dt_step = float(self.dt_sim if dt is None else dt)
 
         rn = 1 - self.ri
         self.vel[self.vi].use(0); self.thermo[self.ti].use(1); self.precip[self.ri].use(2); self.t_terrain.use(3)
-        set_uniforms(self.cs_adv_fwd, {"uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uTerrainTex": 3})
+        set_uniforms(self.cs_adv_fwd, {"uVelIn": 0, "uThermoIn": 1, "uPrecipIn": 2, "uTerrainTex": 3, "uDt": dt_step})
         self.vel_star.bind_to_image(0, read=False, write=True)
         self.thermo_star.bind_to_image(1, read=False, write=True)
         self.precip[rn].bind_to_image(2, read=False, write=True)
@@ -2080,7 +2182,7 @@ class GPUCloudObservatory:
         self.vel[self.vi].use(0); self.vel_star.use(1); self.thermo[self.ti].use(2)
         self.thermo_star.use(3); self.t_terrain.use(4)
         set_uniforms(self.cs_adv_mc, {
-            "uVelOrig": 0, "uVelStar": 1, "uThermoOrig": 2, "uThermoStar": 3, "uTerrainTex": 4,
+            "uVelOrig": 0, "uVelStar": 1, "uThermoOrig": 2, "uThermoStar": 3, "uTerrainTex": 4, "uDt": dt_step,
         })
         self.vel[vn].bind_to_image(0, read=False, write=True)
         self.thermo[tn].bind_to_image(1, read=False, write=True)
@@ -2107,6 +2209,7 @@ class GPUCloudObservatory:
             "uWDampRate": float(1.0 / self.tau_w_damp) if (self.damping_enabled and self.tau_w_damp and self.tau_w_damp > 0.0) else 0.0,
             "uDiffVel": float(self.diff_vel) if self.damping_enabled else 0.0,
             "uDiffTh": float(self.diff_th) if self.damping_enabled else 0.0,
+            "uDt": dt_step,
         })
         self.vel[vn].bind_to_image(0, read=False, write=True)
         self.thermo[tn].bind_to_image(1, read=False, write=True)
@@ -2124,6 +2227,7 @@ class GPUCloudObservatory:
         set_uniforms(self.cs_vort_div, {
             "uVelIn": 0, "uVortIn": 1, "uTerrainTex": 2,
             "uVortEps": float(self.vort_eps) if self.damping_enabled else 0.0,
+            "uDt": dt_step,
         })
         self.vel[vn].bind_to_image(0, read=False, write=True)
         self.rhs.bind_to_image(1, read=False, write=True)
@@ -2152,9 +2256,9 @@ class GPUCloudObservatory:
 
         jl = min(int((self.low_layer[0] + 0.5 * self.low_layer[1]) / DY), NY - 1)
         jm = min(int((self.mid_layer[0] + 0.5 * self.mid_layer[1]) / DY), NY - 1)
-        self.shift_low = (self.shift_low + np.array((self.U_prof[jl] / LX, self.W_prof[jl] / LZ)) * DT_SIM) % 1.0
-        self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * DT_SIM) % 1.0
-        self.phase = (self.phase + DT_SIM / 2200.0) % (2.0 * math.pi)
+        self.shift_low = (self.shift_low + np.array((self.U_prof[jl] / LX, self.W_prof[jl] / LZ)) * dt_step) % 1.0
+        self.shift_mid = (self.shift_mid + np.array((self.U_prof[jm] / LX, self.W_prof[jm] / LZ)) * dt_step) % 1.0
+        self.phase = (self.phase + dt_step / 2200.0) % (2.0 * math.pi)
         self.step_count += 1
         if self.forcing_enabled and self.step_count % 6 == 0:
             self.update_cover_feedback()
