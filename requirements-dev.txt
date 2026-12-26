@@ -1,0 +1,4 @@
+# Dependencias de pruebas, formateo y análisis estático (Fase 8.5)
+pytest==9.2.0
+ruff==0.9.6
+mypy==1.15.0
